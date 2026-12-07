@@ -23,6 +23,8 @@ const teamActivitySchema = new mongoose.Schema(
         'member_kicked',
         'role_changed',
         'achievement_earned',
+        'territory_claimed',
+        'territory_flipped',
       ],
       required: true,
     },

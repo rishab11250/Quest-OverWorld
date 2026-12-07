@@ -37,7 +37,7 @@ _Transforming physical environments into dynamic, multiplayer waypoint expeditio
 - **Live Topographical Canvas**: Real-time projection of player position against campus checkpoint waypoints.
 - **Dynamic Sonar & Compass Bearing**: Calculates distance (in meters) and cardinal direction arrow using the **Haversine formula**.
 - **Prerequisite Graph & Branching Paths**: Stations declare explicit prerequisite checkpoints; a waypoint unlocks once all its prerequisites are cleared, enabling multi-path branching or auto-chained sequential progression.
-- **Offline-Tolerant Checkpoint Scanning**: Checkpoint scans made while offline are queued on-device and synced automatically once connectivity returns, replayed in order so team-progression rules are respected; stale/cached GPS is supported with a wider verification radius (+50m buffer) when a fresh fix isn't available.
+- **Offline-Tolerant Checkpoint Scanning**: Scans recorded while offline are queued on-device and replayed upon reconnecting. Server stamps receipt time (`verifiedAt`) as authoritative while preserving `clientScannedAt` telemetry; stale/cached GPS receives an extended buffer (+50m).
 - **Bounty & Waypoint Hints**: Optional hints available per checkpoint and challenge at a configurable point cost, deducted from team score (never below zero); revealing a hint is a one-time charge per team, and the app warns if spending drops the team below a guild perk threshold.
 - **Atmospheric Day/Night Engine**: Tint shifts based on real-time solar hours (Dawn, Day, Dusk, Midnight).
 - **Sub-meter High Precision GPS**: Configurable GPS accuracy modes (`Highest` vs `Balanced` battery saver).
@@ -108,7 +108,7 @@ graph TB
         CORS_HELMET["Security Headers & Rate Limiter"]
     end
 
-    subgraph Services ["⚙️ Core Backend Micro-Controllers"]
+    subgraph Controllers ["⚙️ Express Controllers (Modular Monolith)"]
         AUTH_SVC["Auth Controller (bcryptjs)"]
         TEAM_SVC["Team & Hierarchy Controller"]
         QUEST_SVC["Quest & Checkpoint Radar Controller"]
@@ -141,6 +141,15 @@ graph TB
     CHALLENGE_SVC --> CLOUDINARY
     ADMIN_SVC --> MONGO
 ```
+
+### ⚙️ Architecture & Concurrency Notes (Single-Instance Assumptions)
+
+- **Modular Monolith**: Node.js & Express.js monolithic server structured around domain controllers and Mongoose data models.
+- **Single-Instance In-Memory Squad Presence**: Live squad telemetry coordinates are tracked via an in-memory `Map` inside `socketService.js`. For horizontal multi-instance scaling, configure a Redis adapter (`@socket.io/redis-adapter`) to broadcast socket events across nodes.
+- **Quest Scheduler**: In-process `setInterval` manages quest transition checks. Horizontal scaling requires distributed task locking (e.g., BullMQ / Redlock) to prevent duplicate cron executions.
+- **Honesty-System Campus Geofence**: The 50-meter GPS proximity threshold and physical QR scans are designed as an honesty-system mechanic for campus scavenger events rather than an adversarial cryptographic anti-cheat.
+- **Atomic Concurrency & Idempotency**: Team score increments leverage atomic MongoDB `$inc` operators (`Team.findByIdAndUpdate`) to eliminate lost-update race conditions during concurrent scans; compound unique indexes catch duplicate scans (`E11000`) and return idempotent `alreadyVerified` responses.
+- **Authoritative Server Timestamping**: Checkpoint verifications stamp authoritative server time (`verifiedAt`), retaining client timestamps (`clientScannedAt`) strictly for offline timeline diagnostics.
 
 ---
 
@@ -556,9 +565,13 @@ pnpm android
 
 <a id="testing"></a><a id="development--testing-guide"></a><a id="-development--testing-guide"></a>
 
-### 3. Syntax & Style Checks
+### 3. Automated Tests & Code Quality
 
 ```bash
+# Run server test suite (Node test runner)
+cd server
+pnpm test
+
 # Check backend server syntax
 node --check server.js
 

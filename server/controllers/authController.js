@@ -19,7 +19,7 @@ const generateToken = (user) => {
 // @desc    Register a new user
 // @route   POST /api/auth/register
 // @access  Public
-const register = async (req, res) => {
+const register = async (req, res, next) => {
   try {
     const { name, username, email, password, avatar } = req.body;
     const finalName = name || username;
@@ -66,14 +66,17 @@ const register = async (req, res) => {
       token,
     });
   } catch (error) {
-    return res.status(500).json({ message: error.message || 'Server error during registration' });
+    if (error.code === 11000) {
+      return res.status(400).json({ message: 'User already exists with this email' });
+    }
+    return next(error);
   }
 };
 
 // @desc    Authenticate user & get token
 // @route   POST /api/auth/login
 // @access  Public
-const login = async (req, res) => {
+const login = async (req, res, next) => {
   try {
     const { email, password } = req.body;
 
@@ -115,25 +118,25 @@ const login = async (req, res) => {
       token,
     });
   } catch (error) {
-    return res.status(500).json({ message: error.message || 'Server error during login' });
+    return next(error);
   }
 };
 
 // @desc    Get current user profile
 // @route   GET /api/auth/me
 // @access  Private
-const getMe = async (req, res) => {
+const getMe = async (req, res, next) => {
   try {
     return res.status(200).json({ user: req.user });
   } catch (error) {
-    return res.status(500).json({ message: error.message || 'Server error' });
+    return next(error);
   }
 };
 
 // @desc    Update user profile (name, avatar)
 // @route   PUT /api/auth/me
 // @access  Private
-const updateMe = async (req, res) => {
+const updateMe = async (req, res, next) => {
   try {
     const { name, avatar } = req.body;
     const user = await User.findById(req.user._id);
@@ -162,7 +165,7 @@ const updateMe = async (req, res) => {
       message: 'Profile updated successfully',
     });
   } catch (error) {
-    return res.status(500).json({ message: error.message || 'Server error updating profile' });
+    return next(error);
   }
 };
 
@@ -172,3 +175,4 @@ module.exports = {
   getMe,
   updateMe,
 };
+

@@ -1,4 +1,7 @@
 const { Server } = require('socket.io');
+const jwt = require('jsonwebtoken');
+const User = require('../models/User');
+const Team = require('../models/Team');
 
 // In-memory squad presence tracking
 // squadPresence: Map<teamId, Map<userId, { socketId, userId, userName, userAvatar, latitude, longitude, heading, updatedAt }>>
@@ -8,9 +11,10 @@ const squadPresence = new Map();
 const STALE_TIMEOUT_MS = 90 * 1000;
 
 function initSocketService(httpServer) {
+  const corsOrigin = process.env.CORS_ORIGIN || '*';
   const io = new Server(httpServer, {
     cors: {
-      origin: '*',
+      origin: corsOrigin === '*' ? true : corsOrigin.split(',').map((o) => o.trim()),
       methods: ['GET', 'POST'],
       credentials: true,
     },
@@ -18,31 +22,81 @@ function initSocketService(httpServer) {
     pingTimeout: 5000,
   });
 
-  io.on('connection', (socket) => {
-    let currentTeamId = null;
-    let currentUserId = null;
+  // JWT Authentication & Team Membership Authorization Middleware
+  io.use(async (socket, next) => {
+    try {
+      const rawToken =
+        socket.handshake.auth?.token ||
+        socket.handshake.headers?.authorization?.replace(/^Bearer\s+/i, '');
 
-    // Teammate joins their squad room
-    socket.on('squad:join', (payload = {}) => {
-      const { teamId, userId, userName, userAvatar } = payload;
-      if (!teamId || !userId) return;
-
-      currentTeamId = String(teamId);
-      currentUserId = String(userId);
-
-      const roomName = `squad:${currentTeamId}`;
-      socket.join(roomName);
-
-      if (!squadPresence.has(currentTeamId)) {
-        squadPresence.set(currentTeamId, new Map());
+      if (!rawToken) {
+        return next(new Error('Authentication error: Missing JWT token.'));
       }
 
-      const teamMap = squadPresence.get(currentTeamId);
-      teamMap.set(currentUserId, {
+      if (!process.env.JWT_SECRET) {
+        return next(new Error('Server configuration error: JWT_SECRET not set.'));
+      }
+
+      const decoded = jwt.verify(rawToken, process.env.JWT_SECRET);
+      if (!decoded?.id) {
+        return next(new Error('Authentication error: Invalid token payload.'));
+      }
+
+      const user = await User.findById(decoded.id).select('name avatar isBanned status');
+      if (!user || user.isBanned || user.status === 'banned') {
+        return next(new Error('Authentication error: User not found or banned.'));
+      }
+
+      // Authoritative DB team membership lookup
+      const team = await Team.findOne({ members: user._id }).select('_id name isBanned status');
+
+      // Attach authoritative verified identity to socket
+      socket.user = {
+        _id: user._id.toString(),
+        name: user.name,
+        avatar: user.avatar || 'shield-crown',
+        teamId: team && !team.isBanned && team.status !== 'banned' ? team._id.toString() : null,
+      };
+
+      next();
+    } catch (err) {
+      return next(new Error(`Authentication error: ${err.message}`));
+    }
+  });
+
+  io.on('connection', (socket) => {
+    const userId = socket.user._id;
+    let teamId = socket.user.teamId;
+
+    // Teammate joins their squad room (ID parameters ignored; derived strictly from authenticated user)
+    socket.on('squad:join', async () => {
+      // Re-verify team membership if team was joined recently
+      if (!teamId) {
+        const team = await Team.findOne({ members: userId }).select('_id isBanned status');
+        if (team && !team.isBanned && team.status !== 'banned') {
+          teamId = team._id.toString();
+          socket.user.teamId = teamId;
+        }
+      }
+
+      if (!teamId) {
+        socket.emit('squad:error', { message: 'Must belong to an active, unbanned squad.' });
+        return;
+      }
+
+      const roomName = `squad:${teamId}`;
+      socket.join(roomName);
+
+      if (!squadPresence.has(teamId)) {
+        squadPresence.set(teamId, new Map());
+      }
+
+      const teamMap = squadPresence.get(teamId);
+      teamMap.set(userId, {
         socketId: socket.id,
-        userId: currentUserId,
-        userName: userName || 'Teammate',
-        userAvatar: userAvatar || 'shield-crown',
+        userId,
+        userName: socket.user.name,
+        userAvatar: socket.user.avatar,
         latitude: null,
         longitude: null,
         heading: 0,
@@ -51,91 +105,92 @@ function initSocketService(httpServer) {
 
       // Send initial snapshot of all active squad members to newly joined member
       const activeMembers = Array.from(teamMap.values())
-        .filter((m) => m.userId !== currentUserId)
+        .filter((m) => m.userId !== userId)
         .map(({ socketId, ...rest }) => rest);
 
       socket.emit('squad:roster_snapshot', activeMembers);
 
-      // Notify others in room
+      // Notify others in squad room
       socket.to(roomName).emit('squad:member_joined', {
-        userId: currentUserId,
-        userName,
-        userAvatar,
+        userId,
+        userName: socket.user.name,
+        userAvatar: socket.user.avatar,
       });
     });
 
     // Teammate streams GPS location & compass heading
     socket.on('squad:telemetry', (payload = {}) => {
-      const { teamId, userId, userName, userAvatar, latitude, longitude, heading } = payload;
-      if (!teamId || !userId || latitude == null || longitude == null) return;
+      if (!teamId) return;
 
-      const teamKey = String(teamId);
-      const userKey = String(userId);
-      const roomName = `squad:${teamKey}`;
+      const { latitude, longitude, heading } = payload;
+      // Coordinate validity check
+      if (
+        latitude == null ||
+        longitude == null ||
+        isNaN(latitude) ||
+        isNaN(longitude) ||
+        latitude < -90 ||
+        latitude > 90 ||
+        longitude < -180 ||
+        longitude > 180
+      ) {
+        return;
+      }
 
-      if (!squadPresence.has(teamKey)) {
-        squadPresence.set(teamKey, new Map());
+      const roomName = `squad:${teamId}`;
+      if (!squadPresence.has(teamId)) {
+        squadPresence.set(teamId, new Map());
       }
 
       const memberData = {
         socketId: socket.id,
-        userId: userKey,
-        userName: userName || 'Teammate',
-        userAvatar: userAvatar || 'shield-crown',
-        latitude,
-        longitude,
-        heading: heading || 0,
+        userId,
+        userName: socket.user.name,
+        userAvatar: socket.user.avatar,
+        latitude: Number(latitude),
+        longitude: Number(longitude),
+        heading: Number(heading) || 0,
         updatedAt: Date.now(),
       };
 
-      squadPresence.get(teamKey).set(userKey, memberData);
+      squadPresence.get(teamId).set(userId, memberData);
 
       // Broadcast telemetry to other squad members in real-time
       const { socketId, ...broadcastPayload } = memberData;
       socket.to(roomName).emit('squad:member_telemetry', broadcastPayload);
     });
 
-    // Teammate leaves or changes squad
-    socket.on('squad:leave', (payload = {}) => {
-      const teamId = payload.teamId || currentTeamId;
-      const userId = payload.userId || currentUserId;
-      if (!teamId || !userId) return;
+    // Teammate leaves squad room
+    socket.on('squad:leave', () => {
+      if (!teamId) return;
 
-      const teamKey = String(teamId);
-      const userKey = String(userId);
-      const roomName = `squad:${teamKey}`;
-
+      const roomName = `squad:${teamId}`;
       socket.leave(roomName);
 
-      if (squadPresence.has(teamKey)) {
-        const teamMap = squadPresence.get(teamKey);
-        teamMap.delete(userKey);
+      if (squadPresence.has(teamId)) {
+        const teamMap = squadPresence.get(teamId);
+        teamMap.delete(userId);
         if (teamMap.size === 0) {
-          squadPresence.delete(teamKey);
+          squadPresence.delete(teamId);
         }
       }
 
-      socket.to(roomName).emit('squad:member_left', { userId: userKey });
-      currentTeamId = null;
-      currentUserId = null;
+      socket.to(roomName).emit('squad:member_left', { userId });
+      teamId = null;
     });
 
     // Disconnect cleanup
     socket.on('disconnect', () => {
-      if (currentTeamId && currentUserId) {
-        const teamKey = currentTeamId;
-        const userKey = currentUserId;
-        const roomName = `squad:${teamKey}`;
-
-        if (squadPresence.has(teamKey)) {
-          const teamMap = squadPresence.get(teamKey);
-          teamMap.delete(userKey);
+      if (teamId) {
+        const roomName = `squad:${teamId}`;
+        if (squadPresence.has(teamId)) {
+          const teamMap = squadPresence.get(teamId);
+          teamMap.delete(userId);
           if (teamMap.size === 0) {
-            squadPresence.delete(teamKey);
+            squadPresence.delete(teamId);
           }
         }
-
-        socket.to(roomName).emit('squad:member_left', { userId: userKey });
+        socket.to(roomName).emit('squad:member_left', { userId });
       }
     });
   });
@@ -143,15 +198,15 @@ function initSocketService(httpServer) {
   // Background cleanup for inactive/stale heartbeats
   setInterval(() => {
     const now = Date.now();
-    for (const [teamId, teamMap] of squadPresence.entries()) {
-      for (const [userId, member] of teamMap.entries()) {
+    for (const [tId, teamMap] of squadPresence.entries()) {
+      for (const [uId, member] of teamMap.entries()) {
         if (now - member.updatedAt > STALE_TIMEOUT_MS) {
-          teamMap.delete(userId);
-          io.to(`squad:${teamId}`).emit('squad:member_left', { userId });
+          teamMap.delete(uId);
+          io.to(`squad:${tId}`).emit('squad:member_left', { userId: uId });
         }
       }
       if (teamMap.size === 0) {
-        squadPresence.delete(teamId);
+        squadPresence.delete(tId);
       }
     }
   }, 30000);

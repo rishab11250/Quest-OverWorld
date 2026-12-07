@@ -53,32 +53,31 @@ const verifyCheckpoint = async (req, res) => {
       return res.status(400).json({ message: 'Invalid or unrecognized QR code for this quest.' });
     }
 
-    // 2. Validate scan timestamp (reject if older than 5 minutes)
+    // 2. Validate scan timestamp (reject future timestamps, validate within quest timeline without arbitrary 5m drop)
+    let clientTimestamp = null;
     if (scannedAt) {
       const scanDate = new Date(scannedAt);
-      if (isNaN(scanDate.getTime()) || Date.now() - scanDate.getTime() > 5 * 60 * 1000) {
-        return res.status(400).json({ message: 'Scan timestamp is too old to verify' });
+      if (isNaN(scanDate.getTime())) {
+        return res.status(400).json({ message: 'Invalid scan timestamp format.' });
       }
+      // Reject future fabricated timestamps (> 2 minutes ahead for clock skew)
+      if (scanDate.getTime() > Date.now() + 2 * 60 * 1000) {
+        return res.status(400).json({ message: 'Scan timestamp cannot be in the future.' });
+      }
+      clientTimestamp = scanDate;
     }
 
-    // 3. Idempotent check: if already verified, return 200 with alreadyVerified: true
-    const existingProgress = await Progress.findOne({
-      teamId: team._id,
-      checkpointId: checkpoint._id,
-    });
-
-    if (existingProgress) {
-      const allQuestCheckpoints = await Checkpoint.find({ questId: team.questId }).sort({
-        order: 1,
-      });
+    // 3. Helper to query unlocked branching path checkpoints
+    const getUnlockedStatus = async () => {
+      const allQuestCheckpoints = await Checkpoint.find({ questId: team.questId }).sort({ order: 1 });
       const clearedCheckpointIds = await Progress.distinct('checkpointId', {
         teamId: team._id,
         questId: team.questId,
       });
       const clearedSet = new Set(clearedCheckpointIds.map((id) => id.toString()));
 
-      const unlockedCheckpoints = allQuestCheckpoints
-        .filter((cp) => !clearedSet.has(cp._id.toString()))
+      const remaining = allQuestCheckpoints.filter((cp) => !clearedSet.has(cp._id.toString()));
+      const unlocked = remaining
         .filter((cp) => {
           if (!cp.prerequisites || cp.prerequisites.length === 0) return true;
           return cp.prerequisites.every((pId) => clearedSet.has(pId.toString()));
@@ -92,6 +91,20 @@ const verifyCheckpoint = async (req, res) => {
           radius: cp.radius,
         }));
 
+      return {
+        unlockedCheckpoints: unlocked,
+        isQuestCompleted: remaining.length === 0 || unlocked.length === 0,
+      };
+    };
+
+    // 4. Idempotent check: if already verified, return 200 with alreadyVerified: true
+    const existingProgress = await Progress.findOne({
+      teamId: team._id,
+      checkpointId: checkpoint._id,
+    });
+
+    if (existingProgress) {
+      const { unlockedCheckpoints } = await getUnlockedStatus();
       return res.status(200).json({
         success: true,
         alreadyVerified: true,
@@ -101,7 +114,7 @@ const verifyCheckpoint = async (req, res) => {
       });
     }
 
-    // 4. Enforce prerequisite checkpoints (branching DAG paths)
+    // 5. Enforce prerequisite checkpoints (branching DAG paths)
     if (checkpoint.prerequisites && checkpoint.prerequisites.length > 0) {
       const clearedCount = await Progress.countDocuments({
         teamId: team._id,
@@ -112,7 +125,7 @@ const verifyCheckpoint = async (req, res) => {
       }
     }
 
-    // 5. Enforce Mandatory GPS Proximity (Anti-Cheat, optional bypass in testing)
+    // 6. Enforce Mandatory GPS Proximity (Honesty-system geofence, optional bypass in testing)
     const isDevBypass = process.env.BYPASS_GEOFENCE === 'true';
     if (!isDevBypass) {
       if (latitude == null || longitude == null || isNaN(latitude) || isNaN(longitude)) {
@@ -144,23 +157,46 @@ const verifyCheckpoint = async (req, res) => {
       }
     }
 
-    // 6. Record Progress with Guild XP Multiplier & authoritative scan timestamp
+    // 7. Record Progress with authoritative server receipt time & handle E11000 race safely
     const xpResult = calculateAwardedXp(checkpoint.points, team.score || 0);
-    const effectiveScannedAt =
-      scannedAt && !isNaN(new Date(scannedAt).getTime()) ? new Date(scannedAt) : new Date();
+    const serverReceiptTime = new Date();
 
-    const progress = await Progress.create({
-      teamId: team._id,
-      questId: team.questId,
-      checkpointId: checkpoint._id,
-      verifiedBy: req.user._id,
-      pointsAwarded: xpResult.finalPoints,
-      createdAt: effectiveScannedAt,
-    });
+    let progress;
+    try {
+      progress = await Progress.create({
+        teamId: team._id,
+        questId: team.questId,
+        checkpointId: checkpoint._id,
+        verifiedBy: req.user._id,
+        pointsAwarded: xpResult.finalPoints,
+        verifiedAt: serverReceiptTime, // Authoritative server timestamp
+        clientScannedAt: clientTimestamp, // Non-authoritative client telemetry
+      });
+    } catch (createErr) {
+      if (createErr.code === 11000) {
+        // Race condition: another teammate cleared checkpoint concurrently
+        const alreadyDone = await Progress.findOne({
+          teamId: team._id,
+          checkpointId: checkpoint._id,
+        });
+        const { unlockedCheckpoints } = await getUnlockedStatus();
+        return res.status(200).json({
+          success: true,
+          alreadyVerified: true,
+          message: 'This checkpoint has already been verified.',
+          progress: alreadyDone,
+          unlockedCheckpoints,
+        });
+      }
+      throw createErr;
+    }
 
-    // 7. Update Team Score
-    team.score = (team.score || 0) + xpResult.finalPoints;
-    await team.save();
+    // 8. Atomic score update using $inc (prevents lost-update race condition)
+    const updatedTeam = await Team.findByIdAndUpdate(
+      team._id,
+      { $inc: { score: xpResult.finalPoints } },
+      { new: true }
+    );
 
     // Log team activity & evaluate achievements (fire-and-forget)
     const actorName = req.user.name || 'A player';
@@ -171,40 +207,15 @@ const verifyCheckpoint = async (req, res) => {
       message: `${actorName} cleared Checkpoint ${checkpoint.order}: ${checkpoint.title} (+${xpResult.finalPoints} XP)`,
     }).catch((actErr) => console.error('[TeamActivity Error]', actErr.message));
 
-    evaluateAchievements(team, {
+    evaluateAchievements(updatedTeam, {
       checkpointId: checkpoint._id,
       order: checkpoint.order,
       actorId: req.user._id,
-      timestamp: effectiveScannedAt,
+      timestamp: serverReceiptTime,
     }).catch((achErr) => console.error('[Achievement Error]', achErr.message));
 
-    // 8. Find newly unlocked checkpoints in sequence/branches
-    const allQuestCheckpoints = await Checkpoint.find({ questId: team.questId }).sort({ order: 1 });
-    const clearedCheckpointIds = await Progress.distinct('checkpointId', {
-      teamId: team._id,
-      questId: team.questId,
-    });
-    const clearedSet = new Set(clearedCheckpointIds.map((id) => id.toString()));
-
-    const remainingCheckpoints = allQuestCheckpoints.filter(
-      (cp) => !clearedSet.has(cp._id.toString())
-    );
-
-    const unlockedCheckpoints = remainingCheckpoints
-      .filter((cp) => {
-        if (!cp.prerequisites || cp.prerequisites.length === 0) return true;
-        return cp.prerequisites.every((pId) => clearedSet.has(pId.toString()));
-      })
-      .map((cp) => ({
-        _id: cp._id,
-        order: cp.order,
-        title: cp.title,
-        clue: cp.clue,
-        points: cp.points,
-        radius: cp.radius,
-      }));
-
-    const isQuestCompleted = remainingCheckpoints.length === 0 || unlockedCheckpoints.length === 0;
+    // 9. Find newly unlocked checkpoints in sequence/branches
+    const { unlockedCheckpoints, isQuestCompleted } = await getUnlockedStatus();
 
     return res.status(200).json({
       success: true,
@@ -213,7 +224,7 @@ const verifyCheckpoint = async (req, res) => {
       bonusXp: xpResult.bonusXp,
       appliedMultiplier: xpResult.appliedMultiplier,
       guildLevel: xpResult.guildLevel,
-      totalScore: team.score,
+      totalScore: updatedTeam.score,
       clearedCheckpoint: {
         _id: checkpoint._id,
         title: checkpoint.title,
@@ -224,22 +235,13 @@ const verifyCheckpoint = async (req, res) => {
       ...(locationStale ? { warning: 'Stale location used — verified with extended buffer' } : {}),
     });
   } catch (error) {
-    if (error.code === 11000) {
-      const existing = await Progress.findOne({
-        teamId: team._id,
-        checkpointId: checkpoint._id,
-      });
-      return res.status(200).json({
-        success: true,
-        alreadyVerified: true,
-        message: 'This checkpoint has already been verified.',
-        progress: existing,
-        unlockedCheckpoints: [],
-      });
-    }
-    return res
-      .status(500)
-      .json({ message: error.message || 'Server error during checkpoint verification' });
+    console.error('[Checkpoint Verification Error]', error);
+    const status = error.statusCode || 500;
+    const message =
+      process.env.NODE_ENV === 'production' && status === 500
+        ? 'Server error during checkpoint verification'
+        : error.message || 'Server error during checkpoint verification';
+    return res.status(status).json({ message });
   }
 };
 

@@ -12,6 +12,7 @@ const challengeRoutes = require('./routes/challenges');
 const leaderboardRoutes = require('./routes/leaderboard');
 const adminRoutes = require('./routes/admin');
 const announcementRoutes = require('./routes/announcements');
+const territoryRoutes = require('./routes/territory');
 
 const app = express();
 
@@ -72,6 +73,7 @@ app.use('/api/challenges', challengeRoutes);
 app.use('/api/leaderboard', leaderboardRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/announcements', announcementRoutes);
+app.use('/api/territory', territoryRoutes);
 
 // Image Upload Endpoint (Protected with auth, rate-limit, and payload format validation)
 const { protect } = require('./middleware/auth');

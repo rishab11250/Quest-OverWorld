@@ -1,13 +1,13 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   TouchableOpacity,
-  Animated,
-  Easing,
+  ActivityIndicator,
+  Platform,
+  Alert,
   Dimensions,
-  PanResponder,
 } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import colors from '../theme/colors';
@@ -22,13 +22,38 @@ import {
 import { triggerHaptic } from '../lib/haptics';
 import { playSound } from '../lib/sound';
 import { getTimeOfDayAtmosphere } from '../theme/atmosphere';
-import { useTour } from '../context/TourContext';
+import {
+  recordExploration,
+  getVisitedHexCells,
+  buildFogOfWarGeoJSON,
+  isCheckpointDiscovered,
+} from '../lib/fogOfWar';
+import {
+  fetchTerritories,
+  claimCurrentTerritory,
+  buildTerritoryGeoJSON,
+} from '../lib/territory';
+import {
+  RPG_STYLE_URLS,
+  FOG_OF_WAR_LAYERS,
+  TERRITORY_LAYERS,
+} from '../lib/rpgMapStyle';
+import { downloadCampusOfflinePack } from '../lib/offlineTiles';
+import { getSocket } from '../lib/socket';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
-const MAP_WIDTH = Math.min(380, SCREEN_WIDTH - 32);
-const MAP_HEIGHT = 330;
-const MAP_CENTER_X = MAP_WIDTH / 2;
-const MAP_CENTER_Y = MAP_HEIGHT / 2;
+const MAP_HEIGHT = 360;
+
+// Safe dynamic import for MapLibre
+let MapLibreGL = null;
+try {
+  MapLibreGL = require('@maplibre/maplibre-react-native').default;
+  if (MapLibreGL && MapLibreGL.setAccessToken) {
+    MapLibreGL.setAccessToken(null);
+  }
+} catch {
+  MapLibreGL = null;
+}
 
 export default function OverworldMap({
   checkpoints = [],
@@ -39,19 +64,20 @@ export default function OverworldMap({
   teammates = [],
   onSelectPin,
   onRecenter,
-  onPanStart,
-  onPanEnd,
 }) {
-  const { activeTourTarget } = useTour() || {};
-  const [zoomLevel, setZoomLevel] = useState(1);
-  const pulseAnim = useRef(new Animated.Value(1)).current;
-  const sonarAnim = useRef(new Animated.Value(0)).current;
   const atmosphere = getTimeOfDayAtmosphere();
-
-  const pan = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
-  const currentPan = useRef({ x: 0, y: 0 });
   const [deviceHeading, setDeviceHeading] = useState(0);
+  const [zoomLevel, setZoomLevel] = useState(16);
+  const [mapTheme, setMapTheme] = useState('parchment'); // 'parchment' | 'darkFantasy'
+  const [visitedHexes, setVisitedHexes] = useState([]);
+  const [territoryHexes, setTerritoryHexes] = useState([]);
+  const [claiming, setClaiming] = useState(false);
+  const [offlinePackStatus, setOfflinePackStatus] = useState(null);
+  const [statusNotification, setStatusNotification] = useState(null);
 
+  const cameraRef = useRef(null);
+
+  // Subscribe to device compass heading
   useEffect(() => {
     let sub = null;
     startHeadingWatcher((heading) => {
@@ -59,111 +85,189 @@ export default function OverworldMap({
     }).then((s) => {
       sub = s;
     });
-
     return () => {
       if (sub?.remove) sub.remove();
     };
   }, []);
 
+  // Initialize Fog of War and Territory data
   useEffect(() => {
-    const id = pan.addListener((val) => {
-      currentPan.current = val;
+    let isMounted = true;
+
+    getVisitedHexCells().then((cells) => {
+      if (isMounted) setVisitedHexes(cells);
     });
+
+    fetchTerritories().then((data) => {
+      if (isMounted && data?.hexes) {
+        setTerritoryHexes(data.hexes);
+      }
+    });
+
     return () => {
-      pan.removeListener(id);
+      isMounted = false;
     };
-  }, [pan]);
+  }, []);
 
-  const panResponder = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onStartShouldSetPanResponderCapture: () => false,
-      onMoveShouldSetPanResponder: (_, gestureState) =>
-        Math.abs(gestureState.dx) > 2 || Math.abs(gestureState.dy) > 2,
-      onMoveShouldSetPanResponderCapture: (_, gestureState) =>
-        Math.abs(gestureState.dx) > 2 || Math.abs(gestureState.dy) > 2,
-      onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: () => {
-        if (onPanStart) onPanStart();
-        pan.setOffset({
-          x: currentPan.current.x,
-          y: currentPan.current.y,
+  // Real-time territory updates via Socket.io
+  useEffect(() => {
+    let socket = null;
+    getSocket().then((s) => {
+      socket = s;
+      const handleClaimed = ({ hex, teamName }) => {
+        setTerritoryHexes((prev) => {
+          const filtered = prev.filter((h) => h.hexId !== hex.hexId);
+          return [hex, ...filtered];
         });
-        pan.setValue({ x: 0, y: 0 });
-      },
-      onPanResponderMove: Animated.event([null, { dx: pan.x, dy: pan.y }], {
-        useNativeDriver: false,
-      }),
-      onPanResponderRelease: () => {
-        pan.flattenOffset();
-        if (onPanEnd) onPanEnd();
-      },
-      onPanResponderTerminate: () => {
-        pan.flattenOffset();
-        if (onPanEnd) onPanEnd();
-      },
-    })
-  ).current;
+        showNotification(`🚩 ${teamName} claimed Sector ${hex.hexId.slice(-4)}`);
+      };
 
-  const handleRecenterGps = () => {
+      const handleFlipped = ({ hex, previousTeamName, newTeamName }) => {
+        setTerritoryHexes((prev) => {
+          const filtered = prev.filter((h) => h.hexId !== hex.hexId);
+          return [hex, ...filtered];
+        });
+        showNotification(`⚔️ ${newTeamName} flipped Sector from ${previousTeamName}!`);
+        playSound('level_up');
+        triggerHaptic('heavy');
+      };
+
+      socket.on('territory:claimed', handleClaimed);
+      socket.on('territory:flipped', handleFlipped);
+    });
+
+    return () => {
+      if (socket) {
+        socket.off('territory:claimed');
+        socket.off('territory:flipped');
+      }
+    };
+  }, []);
+
+  // Fog of War: Record player movement exploration
+  useEffect(() => {
+    if (!userLocation?.latitude || !userLocation?.longitude) return;
+
+    recordExploration(userLocation.latitude, userLocation.longitude).then((result) => {
+      if (result.isNewDiscovery) {
+        setVisitedHexes(result.allVisitedCells);
+        triggerHaptic('light');
+        playSound('sonar');
+        showNotification(`🗺️ Fog cleared! +${result.newlyDiscoveredCount} hexes explored`);
+      }
+    });
+  }, [userLocation?.latitude, userLocation?.longitude]);
+
+  const showNotification = (msg) => {
+    setStatusNotification(msg);
+    setTimeout(() => {
+      setStatusNotification((curr) => (curr === msg ? null : curr));
+    }, 4000);
+  };
+
+  // Build GeoJSON features for Fog of War and Territories
+  const fogGeoJSON = useMemo(() => buildFogOfWarGeoJSON(visitedHexes), [visitedHexes]);
+  const territoryGeoJSON = useMemo(() => buildTerritoryGeoJSON(territoryHexes), [territoryHexes]);
+
+  // Recenter Camera to User Coordinates
+  const handleRecenter = () => {
     playSound('radar');
     triggerHaptic('medium');
-    Animated.spring(pan, {
-      toValue: { x: 0, y: 0 },
-      useNativeDriver: false,
-    }).start(() => {
-      currentPan.current = { x: 0, y: 0 };
-    });
+    if (cameraRef.current && userLocation?.latitude && userLocation?.longitude) {
+      cameraRef.current.setCamera({
+        centerCoordinate: [userLocation.longitude, userLocation.latitude],
+        zoomLevel: 16.5,
+        animationDuration: 800,
+        animationMode: 'flyTo',
+      });
+    }
     if (onRecenter) onRecenter();
   };
 
-  // Active Station Beacon Pulse Animation
-  useEffect(() => {
-    const pulseLoop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulseAnim, {
-          toValue: 1.35,
-          duration: 1100,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-        Animated.timing(pulseAnim, {
-          toValue: 1,
-          duration: 1100,
-          easing: Easing.inOut(Easing.ease),
-          useNativeDriver: true,
-        }),
-      ])
-    );
-    pulseLoop.start();
-    return () => pulseLoop.stop();
-  }, [pulseAnim]);
+  // Handle Territory Claim / Rival Flip
+  const handleClaimTerritory = async () => {
+    if (!userLocation?.latitude || !userLocation?.longitude) {
+      Alert.alert('GPS Required', 'Please wait for fresh GPS coordinates to claim territory.');
+      return;
+    }
 
-  // Sonar Radar Sweep Loop
-  useEffect(() => {
-    const sonarLoop = Animated.loop(
-      Animated.timing(sonarAnim, {
-        toValue: 1,
-        duration: 2800,
-        easing: Easing.out(Easing.ease),
-        useNativeDriver: true,
-      })
-    );
-    sonarLoop.start();
-    return () => sonarLoop.stop();
-  }, [sonarAnim]);
+    try {
+      setClaiming(true);
+      playSound('button_tap');
+      triggerHaptic('medium');
 
-  const hasCheckpoints = Array.isArray(checkpoints) && checkpoints.length > 0;
+      const result = await claimCurrentTerritory(userLocation.latitude, userLocation.longitude);
 
-  // Active target checkpoint
+      if (result.flipped) {
+        playSound('level_up');
+        triggerHaptic('heavy');
+        showNotification(result.message || '⚔️ Rival territory flipped!');
+      } else {
+        playSound('quest_complete');
+        triggerHaptic('success');
+        showNotification(result.message || '🚩 Sector captured!');
+      }
+
+      if (result.hex) {
+        setTerritoryHexes((prev) => {
+          const filtered = prev.filter((h) => h.hexId !== result.hex.hexId);
+          return [result.hex, ...filtered];
+        });
+      }
+    } catch (err) {
+      Alert.alert('Claim Failed', err.message || 'Could not claim sector.');
+    } finally {
+      setClaiming(false);
+    }
+  };
+
+  // Handle Offline Tile Pack Download
+  const handleDownloadOfflinePack = async () => {
+    if (!userLocation?.latitude || !userLocation?.longitude) {
+      Alert.alert('GPS Required', 'GPS position needed to calculate campus bounding box.');
+      return;
+    }
+
+    const lat = userLocation.latitude;
+    const lng = userLocation.longitude;
+    const delta = 0.015;
+    const bounds = [
+      [lng - delta, lat - delta], // SW
+      [lng + delta, lat + delta], // NE
+    ];
+
+    setOfflinePackStatus('Downloading campus tile pack...');
+    triggerHaptic('medium');
+
+    const success = await downloadCampusOfflinePack({
+      name: `Campus-Overworld-${Date.now()}`,
+      bounds,
+      minZoom: 14,
+      maxZoom: 17,
+      styleURL: RPG_STYLE_URLS[mapTheme],
+      onProgress: ({ percentage }) => {
+        setOfflinePackStatus(`Caching tiles: ${Math.round(percentage)}%`);
+      },
+      onError: (err) => {
+        Alert.alert('Offline Pack Error', err?.message || 'Tile download failed.');
+        setOfflinePackStatus(null);
+      },
+    });
+
+    if (success) {
+      playSound('quest_complete');
+      triggerHaptic('success');
+      setOfflinePackStatus('✅ Campus tiles cached for offline dead zones!');
+      setTimeout(() => setOfflinePackStatus(null), 5000);
+    }
+  };
+
+  // Active target distance & compass info
   const activeCheckpoint =
-    currentClue ||
-    (hasCheckpoints ? checkpoints.find((c) => c.order === currentOrder) || checkpoints[0] : null);
+    currentClue || (checkpoints.length > 0 ? checkpoints.find((c) => c.order === currentOrder) || checkpoints[0] : null);
 
-  // Calculate distance & bearing between user and active target
   let targetDistance = null;
   let compassInfo = null;
-
   if (userLocation?.latitude && activeCheckpoint?.latitude) {
     targetDistance = getDistanceInMeters(
       userLocation.latitude,
@@ -171,7 +275,6 @@ export default function OverworldMap({
       activeCheckpoint.latitude,
       activeCheckpoint.longitude
     );
-
     compassInfo = getBearingAndDirection(
       userLocation.latitude,
       userLocation.longitude,
@@ -180,398 +283,300 @@ export default function OverworldMap({
     );
   }
 
-  // Dynamic GPS Projection: Project real lat/lng coordinates onto canvas
-  const nodesToRender = [];
-  const teammatesToRender = [];
-  let playerCanvasX = MAP_CENTER_X;
-  let playerCanvasY = MAP_CENTER_Y;
+  const defaultCoords = userLocation
+    ? [userLocation.longitude, userLocation.latitude]
+    : [77.5946, 12.9716];
 
-  const validPoints = checkpoints.filter((cp) => cp.latitude && cp.longitude);
-  const allLats = validPoints.map((p) => p.latitude);
-  const allLngs = validPoints.map((p) => p.longitude);
-
-  if (userLocation?.latitude && userLocation?.longitude) {
-    allLats.push(userLocation.latitude);
-    allLngs.push(userLocation.longitude);
-  }
-
-  (teammates || []).forEach((tm) => {
-    if (tm.latitude && tm.longitude) {
-      allLats.push(tm.latitude);
-      allLngs.push(tm.longitude);
-    }
-  });
-
-  if (allLats.length > 0 && allLngs.length > 0) {
-    const minLat = Math.min(...allLats);
-    const maxLat = Math.max(...allLats);
-    const minLng = Math.min(...allLngs);
-    const maxLng = Math.max(...allLngs);
-
-    const rawLatSpan = maxLat - minLat;
-    const rawLngSpan = maxLng - minLng;
-
-    // Add 35% breathing room buffer so nodes never hit the viewport edges
-    const latBuffer = Math.max(rawLatSpan * 0.35, 0.0008);
-    const lngBuffer = Math.max(rawLngSpan * 0.35, 0.0008);
-
-    const effectiveMinLat = minLat - latBuffer;
-    const effectiveMaxLat = maxLat + latBuffer;
-    const effectiveMinLng = minLng - lngBuffer;
-    const effectiveMaxLng = maxLng + lngBuffer;
-
-    const latSpan = Math.max(effectiveMaxLat - effectiveMinLat, 0.001);
-    const lngSpan = Math.max(effectiveMaxLng - effectiveMinLng, 0.001);
-
-    const PADDING_X = 40;
-    const PADDING_Y = 45;
-    const USABLE_W = MAP_WIDTH - PADDING_X * 2;
-    const USABLE_H = MAP_HEIGHT - PADDING_Y * 2;
-
-    checkpoints.forEach((cp, idx) => {
-      let x = MAP_CENTER_X;
-      let y = MAP_CENTER_Y;
-
-      if (cp.latitude && cp.longitude) {
-        x = PADDING_X + ((cp.longitude - effectiveMinLng) / lngSpan) * USABLE_W;
-        y = MAP_HEIGHT - PADDING_Y - ((cp.latitude - effectiveMinLat) / latSpan) * USABLE_H;
-      } else {
-        // Fallback evenly distributed if coordinates are pending
-        x = PADDING_X + (idx / Math.max(checkpoints.length - 1, 1)) * USABLE_W;
-        y = PADDING_Y + (idx / Math.max(checkpoints.length - 1, 1)) * USABLE_H;
-      }
-
-      nodesToRender.push({
-        ...cp,
-        _id: cp._id || `station-${cp.order || idx + 1}`,
-        title: cp.title || `Station ${cp.order || idx + 1}`,
-        order: cp.order || idx + 1,
-        points: cp.points || 100,
-        x: Math.round(x),
-        y: Math.round(y),
-      });
-    });
-
-    if (userLocation?.latitude && userLocation?.longitude) {
-      playerCanvasX = Math.round(
-        PADDING_X + ((userLocation.longitude - effectiveMinLng) / lngSpan) * USABLE_W
-      );
-      playerCanvasY = Math.round(
-        MAP_HEIGHT - PADDING_Y - ((userLocation.latitude - effectiveMinLat) / latSpan) * USABLE_H
-      );
-    }
-
-    (teammates || []).forEach((tm) => {
-      if (tm.latitude && tm.longitude) {
-        const x = Math.round(
-          PADDING_X + ((tm.longitude - effectiveMinLng) / lngSpan) * USABLE_W
-        );
-        const y = Math.round(
-          MAP_HEIGHT - PADDING_Y - ((tm.latitude - effectiveMinLat) / latSpan) * USABLE_H
-        );
-        teammatesToRender.push({
-          ...tm,
-          x,
-          y,
-        });
-      }
-    });
-  }
-
-  const sonarScale = sonarAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: [1, 3.4],
-  });
-  const sonarOpacity = sonarAnim.interpolate({
-    inputRange: [0, 0.2, 1],
-    outputRange: [0.85, 0.5, 0],
-  });
+  const isMapLibreAvailable = Boolean(MapLibreGL && MapLibreGL.MapView && Platform.OS !== 'web');
 
   return (
-    <View style={[styles.container, { backgroundColor: atmosphere.bgTint }]}>
-      {/* Target Distance & Bearing HUD Bar */}
-      <View style={styles.hudHeader}>
-        <View style={styles.hudLeft}>
-          <View style={styles.compassDial}>
-            {/* Live True North marker */}
-            <View
-              style={[
-                StyleSheet.absoluteFillObject,
-                {
-                  transform: [{ rotate: `${(360 - deviceHeading) % 360}deg` }],
-                  justifyContent: 'flex-start',
-                  alignItems: 'center',
-                },
-              ]}
-              pointerEvents="none"
-            >
-              <Text style={styles.compassDialN}>N</Text>
-            </View>
-
-            {/* Target Station Vector Needle */}
-            <View
-              style={[
-                styles.compassNeedle,
-                {
-                  transform: [
-                    {
-                      rotate: `${
-                        compassInfo?.bearing != null
-                          ? (compassInfo.bearing - deviceHeading + 360) % 360
-                          : (360 - deviceHeading) % 360
-                      }deg`,
-                    },
-                  ],
-                },
-              ]}
-            >
-              <View style={styles.compassNeedleNorth} />
-              <View style={styles.compassNeedleSouth} />
-            </View>
-          </View>
-
-          <View style={styles.hudTextContainer}>
-            <Text style={styles.hudTargetText} numberOfLines={1} ellipsizeMode="tail">
-              {isCompleted
-                ? 'ALL WAYPOINTS CLEARED'
-                : activeCheckpoint
-                  ? `STATION #${currentOrder}: ${activeCheckpoint.title.toUpperCase()}`
-                  : 'OVERWORLD EXPLORATION RADAR'}
-            </Text>
-            <Text style={styles.hudTargetSub}>
-              {isCompleted
-                ? 'Sector 100% Explored'
-                : hasCheckpoints
-                  ? `Step ${currentOrder} of ${checkpoints.length} Waypoints`
-                  : userLocation
-                    ? `${userLocation.latitude.toFixed(4)}° N, ${userLocation.longitude.toFixed(4)}° E`
-                    : 'Acquiring GPS Telemetry...'}
-            </Text>
-          </View>
+    <View style={styles.container}>
+      {/* Map Header HUD */}
+      <View style={styles.mapHeader}>
+        <View style={styles.hudBadge}>
+          <MaterialCommunityIcons name="fog" size={14} color="#A78BFA" />
+          <Text style={styles.hudBadgeText}>{visitedHexes.length} Hexes Explored</Text>
         </View>
 
-        <View style={styles.hudRight}>
-          {compassInfo ? (
-            <View style={styles.bearingBadge}>
-              <Text style={styles.bearingArrow}>{compassInfo.arrow}</Text>
-              <Text style={styles.bearingText}>{compassInfo.direction}</Text>
-            </View>
-          ) : null}
-
-          <View style={styles.distanceBadge}>
-            <Text style={styles.distanceText}>
-              {isCompleted
-                ? 'CLEARED'
-                : targetDistance != null
-                  ? formatDistance(targetDistance)
-                  : 'RADAR ACTIVE'}
-            </Text>
-          </View>
+        <View style={styles.hudBadge}>
+          <MaterialCommunityIcons name="shield-sword" size={14} color="#F2C84B" />
+          <Text style={styles.hudBadgeText}>{territoryHexes.length} Sectors Held</Text>
         </View>
-      </View>
 
-      {/* Map Board Viewport */}
-      <View
-        style={styles.mapBoard}
-        onTouchStart={onPanStart}
-        onTouchEnd={onPanEnd}
-        {...panResponder.panHandlers}
-      >
-        <Animated.View
-          style={[
-            styles.mapCanvas,
-            {
-              transform: [{ translateX: pan.x }, { translateY: pan.y }, { scale: zoomLevel }],
-            },
-          ]}
-        >
-          {/* Topographic Coordinate Grid Lines */}
-          <View style={styles.gridOverlay} />
-
-          {/* Concentric Radar Rings in Free Exploration Mode */}
-          {!hasCheckpoints ? (
-            <View style={styles.radarRingWrapper} pointerEvents="none">
-              <View style={[styles.staticRadarRing, { width: 90, height: 90, borderRadius: 45 }]} />
-              <View
-                style={[styles.staticRadarRing, { width: 180, height: 180, borderRadius: 90 }]}
-              />
-              <View
-                style={[styles.staticRadarRing, { width: 270, height: 270, borderRadius: 135 }]}
-              />
-              <View style={styles.radarCrosshairH} />
-              <View style={styles.radarCrosshairV} />
-            </View>
-          ) : null}
-
-          {/* Real Station Nodes Rendered from GPS Data */}
-          {nodesToRender.map((node) => {
-            const isCleared = node.order < currentOrder;
-            const isActive = node.order === currentOrder;
-            const isLocked = node.order > currentOrder;
-
-            return (
-              <View key={node._id} style={[styles.nodeContainer, { left: node.x, top: node.y }]}>
-                {isActive ? (
-                  <Animated.View
-                    style={[
-                      styles.beaconRing,
-                      {
-                        transform: [{ scale: pulseAnim }],
-                      },
-                    ]}
-                  />
-                ) : null}
-
-                <TouchableOpacity
-                  style={[
-                    styles.pinCircle,
-                    isCleared && styles.pinCleared,
-                    isActive && styles.pinActive,
-                    isLocked && styles.pinLocked,
-                    activeTourTarget === 'map_pins' && styles.tourTargetGlow,
-                  ]}
-                  onPress={() => {
-                    playSound('radar');
-                    triggerHaptic('light');
-                    if (onSelectPin) onSelectPin(node);
-                  }}
-                  activeOpacity={0.8}
-                >
-                  <MaterialCommunityIcons
-                    name={isCleared ? 'check-bold' : isActive ? 'map-marker-radius' : 'lock'}
-                    size={16}
-                    color={
-                      isCleared ? colors.accent.green : isActive ? colors.accent.gold : '#5A527A'
-                    }
-                  />
-                </TouchableOpacity>
-
-                <View style={[styles.nodeCard, isActive && styles.nodeCardActive]}>
-                  <Text style={[styles.nodeOrderText, isActive && styles.nodeOrderTextActive]}>
-                    #{node.order} · {node.title}
-                  </Text>
-                  <Text style={styles.nodePointsText}>+{node.points} PTS</Text>
-                </View>
-              </View>
-            );
-          })}
-
-          {/* Real User GPS Position Marker */}
-          <View
-            style={[
-              styles.playerNode,
-              {
-                left: playerCanvasX,
-                top: playerCanvasY,
-              },
-            ]}
-          >
-            <Animated.View
-              style={[
-                styles.sonarWave,
-                {
-                  transform: [
-                    {
-                      scale: sonarAnim.interpolate({
-                        inputRange: [0, 1],
-                        outputRange: [1, 2.6],
-                      }),
-                    },
-                  ],
-                  opacity: sonarAnim.interpolate({
-                    inputRange: [0, 0.4, 1],
-                    outputRange: [0.85, 0.4, 0],
-                  }),
-                },
-              ]}
-            />
-            <View style={styles.playerRadar} />
-            <View style={styles.playerAvatar}>
-              <MaterialCommunityIcons name="account" size={14} color="#FFF" />
-            </View>
-            <View style={styles.playerLabelPill}>
-              <Text style={styles.playerLabelText}>YOU</Text>
-            </View>
-          </View>
-
-          {/* Live Squad Teammate Presence Markers */}
-          {teammatesToRender.map((tm) => (
-            <View
-              key={tm.userId}
-              style={[
-                styles.playerNode,
-                {
-                  left: tm.x,
-                  top: tm.y,
-                },
-              ]}
-            >
-              <View style={styles.teammateRadar} />
-              <View style={styles.teammateAvatar}>
-                <MaterialCommunityIcons name="account-group" size={13} color="#FFFFFF" />
-              </View>
-              <View style={styles.teammateLabelPill}>
-                <Text style={styles.teammateLabelText} numberOfLines={1}>
-                  {tm.userName.toUpperCase()}
-                </Text>
-              </View>
-            </View>
-          ))}
-        </Animated.View>
-      </View>
-
-      {/* Map Controls */}
-      <View style={styles.controlsRow}>
         <TouchableOpacity
-          style={[
-            styles.controlBtn,
-            (activeTourTarget === 'map_crosshair' || activeTourTarget === 'map_controls') &&
-              styles.tourTargetGlow,
-          ]}
-          onPress={handleRecenterGps}
+          style={styles.themeToggleBtn}
+          onPress={() => {
+            playSound('button_tap');
+            triggerHaptic('light');
+            setMapTheme((t) => (t === 'parchment' ? 'darkFantasy' : 'parchment'));
+          }}
           activeOpacity={0.8}
         >
-          <MaterialCommunityIcons name="crosshairs-gps" size={16} color={colors.accent.gold} />
-          <Text style={styles.controlText}>Recenter GPS</Text>
+          <MaterialCommunityIcons
+            name={mapTheme === 'parchment' ? 'scroll' : 'sword-cross'}
+            size={14}
+            color="#F2C84B"
+          />
+          <Text style={styles.themeToggleText}>
+            {mapTheme === 'parchment' ? 'Parchment' : 'Dark Realm'}
+          </Text>
         </TouchableOpacity>
+      </View>
 
-        {teammatesToRender.length > 0 ? (
-          <View style={styles.squadTelemetryBadge}>
-            <View style={styles.squadPingDot} />
-            <Text style={styles.squadTelemetryText}>
-              {teammatesToRender.length} SQUAD LIVE
-            </Text>
+      {/* Floating Status Notification */}
+      {statusNotification && (
+        <View style={styles.notificationBanner}>
+          <Text style={styles.notificationText}>{statusNotification}</Text>
+        </View>
+      )}
+
+      {/* Offline Pack Progress Toast */}
+      {offlinePackStatus && (
+        <View style={styles.offlineBanner}>
+          <ActivityIndicator size="small" color="#F2C84B" style={{ marginRight: 6 }} />
+          <Text style={styles.offlineBannerText}>{offlinePackStatus}</Text>
+        </View>
+      )}
+
+      {/* Primary Map Viewport */}
+      <View style={styles.mapViewport}>
+        {isMapLibreAvailable ? (
+          <MapLibreGL.MapView
+            style={styles.mapLibre}
+            styleURL={RPG_STYLE_URLS[mapTheme]}
+            logoEnabled={false}
+            attributionEnabled={false}
+          >
+            <MapLibreGL.Camera
+              ref={cameraRef}
+              centerCoordinate={defaultCoords}
+              zoomLevel={zoomLevel}
+              animationMode="flyTo"
+              animationDuration={800}
+            />
+
+            {/* Fog of War Cleared GeoJSON Layer */}
+            {fogGeoJSON?.features?.length > 0 && (
+              <MapLibreGL.ShapeSource id="fog-of-war-source" shape={fogGeoJSON}>
+                <MapLibreGL.FillLayer {...FOG_OF_WAR_LAYERS.fill} />
+                <MapLibreGL.LineLayer {...FOG_OF_WAR_LAYERS.line} />
+              </MapLibreGL.ShapeSource>
+            )}
+
+            {/* Territory Conquest GeoJSON Layer */}
+            {territoryGeoJSON?.features?.length > 0 && (
+              <MapLibreGL.ShapeSource id="territory-hex-source" shape={territoryGeoJSON}>
+                <MapLibreGL.FillLayer {...TERRITORY_LAYERS.fill} />
+                <MapLibreGL.LineLayer {...TERRITORY_LAYERS.line} />
+              </MapLibreGL.ShapeSource>
+            )}
+
+            {/* Player GPS Pin with Heading Orientation */}
+            {userLocation?.latitude && (
+              <MapLibreGL.PointAnnotation
+                id="player-location"
+                coordinate={[userLocation.longitude, userLocation.latitude]}
+              >
+                <View style={styles.playerMarkerContainer}>
+                  <View
+                    style={[
+                      styles.headingArrow,
+                      { transform: [{ rotate: `${deviceHeading}deg` }] },
+                    ]}
+                  >
+                    <MaterialCommunityIcons name="navigation" size={24} color="#F2C84B" />
+                  </View>
+                  <View style={styles.playerDot} />
+                </View>
+              </MapLibreGL.PointAnnotation>
+            )}
+
+            {/* Teammates Live GPS Markers */}
+            {(teammates || []).map((tm) => {
+              if (!tm.latitude || !tm.longitude) return null;
+              return (
+                <MapLibreGL.PointAnnotation
+                  key={`teammate-${tm.userId}`}
+                  id={`teammate-${tm.userId}`}
+                  coordinate={[tm.longitude, tm.latitude]}
+                >
+                  <View style={styles.teammateMarker}>
+                    <MaterialCommunityIcons
+                      name={tm.userAvatar || 'shield-account'}
+                      size={18}
+                      color="#5FBF7A"
+                    />
+                    <Text style={styles.teammateLabel} numberOfLines={1}>
+                      {tm.userName}
+                    </Text>
+                  </View>
+                </MapLibreGL.PointAnnotation>
+              );
+            })}
+
+            {/* Checkpoints with 100m Fog Discovery Mechanics */}
+            {checkpoints.map((cp) => {
+              if (!cp.latitude || !cp.longitude) return null;
+
+              // Rule: Checkpoint appears if cleared/unlocked OR team is within 100m
+              const isDiscovered =
+                cp.order <= currentOrder ||
+                isCheckpointDiscovered(cp, userLocation, false);
+
+              const isCurrent = cp.order === currentOrder;
+              const isCleared = cp.order < currentOrder;
+
+              return (
+                <MapLibreGL.PointAnnotation
+                  key={`cp-${cp._id}`}
+                  id={`cp-${cp._id}`}
+                  coordinate={[cp.longitude, cp.latitude]}
+                  onSelected={() => onSelectPin?.(cp)}
+                >
+                  <View
+                    style={[
+                      styles.checkpointPin,
+                      !isDiscovered && styles.checkpointFogged,
+                      isCurrent && styles.checkpointCurrent,
+                      isCleared && styles.checkpointCleared,
+                    ]}
+                  >
+                    <MaterialCommunityIcons
+                      name={
+                        !isDiscovered
+                          ? 'help'
+                          : isCleared
+                            ? 'check-bold'
+                            : isCurrent
+                              ? 'crosshairs-gps'
+                              : 'map-marker'
+                      }
+                      size={14}
+                      color={
+                        !isDiscovered
+                          ? '#A78BFA'
+                          : isCleared
+                            ? '#5FBF7A'
+                            : isCurrent
+                              ? '#F2C84B'
+                              : '#F8F4E6'
+                      }
+                    />
+                    <Text style={styles.pinOrderText}>
+                      {isDiscovered ? `#${cp.order}` : '?'}
+                    </Text>
+                  </View>
+                </MapLibreGL.PointAnnotation>
+              );
+            })}
+          </MapLibreGL.MapView>
+        ) : (
+          /* Graceful Grid Fallback for Web/Development environment */
+          <View style={styles.fallbackGrid}>
+            <View style={styles.gridOverlay}>
+              <Text style={styles.fallbackHeader}>MAPLIBRE RPG ENGINE READY</Text>
+              <Text style={styles.fallbackSub}>
+                Parchment Vector Engine active. Fog of War tracking {visitedHexes.length} hexes.
+              </Text>
+              <View style={styles.radarStatsRow}>
+                <View style={styles.radarStatBox}>
+                  <Text style={styles.radarStatValue}>{visitedHexes.length}</Text>
+                  <Text style={styles.radarStatLabel}>Explored Hexes</Text>
+                </View>
+                <View style={styles.radarStatBox}>
+                  <Text style={styles.radarStatValue}>{territoryHexes.length}</Text>
+                  <Text style={styles.radarStatLabel}>Claimed Sectors</Text>
+                </View>
+                <View style={styles.radarStatBox}>
+                  <Text style={styles.radarStatValue}>{checkpoints.length}</Text>
+                  <Text style={styles.radarStatLabel}>Total Waypoints</Text>
+                </View>
+              </View>
+            </View>
           </View>
-        ) : null}
+        )}
 
-        <View
-          style={[
-            styles.zoomGroup,
-            (activeTourTarget === 'map_zoom' || activeTourTarget === 'map_controls') &&
-              styles.tourTargetGlow,
-          ]}
-        >
+        {/* Map Control Floating Action Buttons */}
+        <View style={styles.controlsColumn}>
           <TouchableOpacity
-            style={styles.zoomBtn}
+            style={styles.iconBtn}
             onPress={() => {
-              triggerHaptic('light');
-              setZoomLevel((z) => Math.min(z + 0.15, 1.3));
+              playSound('button_tap');
+              setZoomLevel((z) => Math.min(20, z + 1));
             }}
             activeOpacity={0.8}
           >
-            <Text style={styles.zoomText}>+</Text>
+            <MaterialCommunityIcons name="plus" size={20} color="#F8F4E6" />
           </TouchableOpacity>
+
           <TouchableOpacity
-            style={styles.zoomBtn}
+            style={styles.iconBtn}
             onPress={() => {
-              triggerHaptic('light');
-              setZoomLevel((z) => Math.max(z - 0.15, 0.85));
+              playSound('button_tap');
+              setZoomLevel((z) => Math.max(10, z - 1));
             }}
             activeOpacity={0.8}
           >
-            <Text style={styles.zoomText}>−</Text>
+            <MaterialCommunityIcons name="minus" size={20} color="#F8F4E6" />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.iconBtn, styles.recenterBtn]}
+            onPress={handleRecenter}
+            activeOpacity={0.8}
+          >
+            <MaterialCommunityIcons name="crosshairs-gps" size={20} color="#F2C84B" />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.iconBtn}
+            onPress={handleDownloadOfflinePack}
+            activeOpacity={0.8}
+          >
+            <MaterialCommunityIcons name="download" size={18} color="#5FBF7A" />
           </TouchableOpacity>
         </View>
+
+        {/* Compass & Distance HUD Bar */}
+        {targetDistance != null && (
+          <View style={styles.compassBar}>
+            <View style={styles.compassIndicator}>
+              <MaterialCommunityIcons
+                name="compass-outline"
+                size={16}
+                color="#F2C84B"
+                style={{ marginRight: 4 }}
+              />
+              <Text style={styles.compassText}>
+                {compassInfo?.direction || 'N'} ({compassInfo?.bearing || 0}°)
+              </Text>
+            </View>
+            <Text style={styles.distanceText}>
+              Target: {formatDistance(targetDistance)}
+            </Text>
+          </View>
+        )}
+      </View>
+
+      {/* Territory Action Bar: Claim / Flip Hex */}
+      <View style={styles.territoryBar}>
+        <TouchableOpacity
+          style={[styles.claimButton, claiming && styles.claimButtonDisabled]}
+          onPress={handleClaimTerritory}
+          disabled={claiming}
+          activeOpacity={0.8}
+        >
+          {claiming ? (
+            <ActivityIndicator size="small" color="#1E1A33" />
+          ) : (
+            <>
+              <MaterialCommunityIcons name="flag-triangle" size={18} color="#1E1A33" />
+              <Text style={styles.claimButtonText}>
+                CLAIM / FLIP SECTOR (+25 XP)
+              </Text>
+            </>
+          )}
+        </TouchableOpacity>
       </View>
     </View>
   );
@@ -579,402 +584,265 @@ export default function OverworldMap({
 
 const styles = StyleSheet.create({
   container: {
-    backgroundColor: '#151126',
-    borderRadius: 8,
-    borderWidth: 1.5,
-    borderColor: '#3D3560',
+    backgroundColor: '#1E1A33',
+    borderRadius: 16,
     overflow: 'hidden',
+    borderWidth: 2,
+    borderColor: '#3D355C',
   },
-  hudHeader: {
+  mapHeader: {
     flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    alignItems: 'center',
-    backgroundColor: '#201A38',
-    paddingHorizontal: spacing.md,
-    paddingVertical: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    backgroundColor: '#262042',
     borderBottomWidth: 1,
-    borderBottomColor: '#362E52',
+    borderBottomColor: '#3D355C',
   },
-  hudLeft: {
+  hudBadge: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.sm,
-    flex: 1,
-    paddingRight: spacing.xs,
-  },
-  compassDial: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: '#161326',
-    borderWidth: 1.5,
-    borderColor: colors.accent.gold,
-    justifyContent: 'center',
-    alignItems: 'center',
-    position: 'relative',
-  },
-  compassDialN: {
-    position: 'absolute',
-    top: -2,
-    fontSize: 6,
-    fontWeight: '900',
-    color: colors.accent.gold,
-  },
-  compassNeedle: {
-    width: 14,
-    height: 14,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  compassNeedleNorth: {
-    width: 2,
-    height: 6,
-    backgroundColor: colors.accent.coral,
-    borderTopLeftRadius: 1,
-    borderTopRightRadius: 1,
-  },
-  compassNeedleSouth: {
-    width: 2,
-    height: 6,
-    backgroundColor: '#6A628B',
-    borderBottomLeftRadius: 1,
-    borderBottomRightRadius: 1,
-  },
-  hudTextContainer: {
-    flex: 1,
-  },
-  hudTargetText: {
-    ...typography.captionBold,
-    color: colors.accent.gold,
-    letterSpacing: 0.8,
-    fontSize: 11,
-  },
-  hudTargetSub: {
-    ...typography.caption,
-    fontSize: 10,
-    color: colors.text.onDark.secondary,
-    marginTop: 1,
-  },
-  hudRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    flexShrink: 0,
-  },
-  bearingBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(242, 200, 75, 0.15)',
+    backgroundColor: '#1E1A33',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
     borderWidth: 1,
-    borderColor: colors.accent.gold,
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-    borderRadius: 4,
-    gap: 2,
+    borderColor: '#3D355C',
   },
-  bearingArrow: {
-    color: colors.accent.gold,
+  hudBadgeText: {
     fontSize: 11,
-    fontWeight: '900',
+    fontFamily: typography.pixelBold,
+    color: '#F8F4E6',
+    marginLeft: 5,
   },
-  bearingText: {
-    ...typography.captionBold,
-    fontSize: 9,
-    color: colors.accent.gold,
+  themeToggleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#352D5A',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
   },
-  distanceBadge: {
-    backgroundColor: '#2E274D',
-    borderWidth: 1,
-    borderColor: '#4A4070',
-    paddingHorizontal: 7,
-    paddingVertical: 3,
-    borderRadius: 4,
-  },
-  distanceText: {
-    ...typography.captionBold,
+  themeToggleText: {
     fontSize: 10,
-    color: colors.text.onDark.primary,
-    letterSpacing: 0.5,
+    fontFamily: typography.pixelBold,
+    color: '#F2C84B',
+    marginLeft: 4,
   },
-  mapBoard: {
-    width: '100%',
-    height: MAP_HEIGHT,
-    backgroundColor: '#110D20',
-    position: 'relative',
-    overflow: 'hidden',
+  notificationBanner: {
+    backgroundColor: '#7C3AED',
+    paddingVertical: 5,
+    paddingHorizontal: 12,
+    alignItems: 'center',
   },
-  mapCanvas: {
-    width: MAP_WIDTH,
+  notificationText: {
+    fontSize: 11,
+    fontFamily: typography.pixelBold,
+    color: '#FFFFFF',
+  },
+  offlineBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#1F2937',
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F2C84B',
+  },
+  offlineBannerText: {
+    fontSize: 11,
+    fontFamily: typography.pixelBold,
+    color: '#F2C84B',
+  },
+  mapViewport: {
     height: MAP_HEIGHT,
     position: 'relative',
+    backgroundColor: '#161324',
+  },
+  mapLibre: {
+    flex: 1,
+  },
+  fallbackGrid: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#181528',
+    padding: 16,
   },
   gridOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    borderWidth: 1,
-    borderColor: 'rgba(90, 82, 122, 0.12)',
-  },
-  radarRingWrapper: {
-    ...StyleSheet.absoluteFillObject,
-    justifyContent: 'center',
     alignItems: 'center',
   },
-  staticRadarRing: {
-    position: 'absolute',
-    borderWidth: 1,
-    borderColor: 'rgba(242, 200, 75, 0.12)',
-    borderStyle: 'dashed',
+  fallbackHeader: {
+    fontSize: 14,
+    fontFamily: typography.pixelBold,
+    color: '#F2C84B',
+    marginBottom: 4,
   },
-  radarCrosshairH: {
-    position: 'absolute',
-    width: '100%',
-    height: 1,
-    backgroundColor: 'rgba(90, 82, 122, 0.15)',
-  },
-  radarCrosshairV: {
-    position: 'absolute',
-    height: '100%',
-    width: 1,
-    backgroundColor: 'rgba(90, 82, 122, 0.15)',
-  },
-  nodeContainer: {
-    position: 'absolute',
-    alignItems: 'center',
-    width: 80,
-    marginLeft: -40,
-    marginTop: -20,
-  },
-  pinCircle: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: '#2A2345',
-    borderWidth: 2,
-    borderColor: '#4E4473',
-    justifyContent: 'center',
-    alignItems: 'center',
-    zIndex: 5,
-  },
-  pinActive: {
-    backgroundColor: '#3D3014',
-    borderColor: colors.accent.gold,
-    borderWidth: 2.5,
-  },
-  pinCleared: {
-    backgroundColor: '#163322',
-    borderColor: colors.accent.green,
-  },
-  pinLocked: {
-    backgroundColor: '#1E1933',
-    borderColor: '#3D3560',
-    opacity: 0.7,
-  },
-  beaconRing: {
-    position: 'absolute',
-    top: -6,
-    left: 15,
-    width: 50,
-    height: 50,
-    borderRadius: 25,
-    borderWidth: 2,
-    borderColor: 'rgba(242, 200, 75, 0.5)',
-    backgroundColor: 'rgba(242, 200, 75, 0.15)',
-    zIndex: 2,
-  },
-  nodeCard: {
-    backgroundColor: 'rgba(21, 17, 38, 0.92)',
-    borderWidth: 1,
-    borderColor: '#3D3560',
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 4,
-    marginTop: 4,
-    maxWidth: 90,
-  },
-  nodeCardActive: {
-    borderColor: colors.accent.gold,
-    backgroundColor: '#251E0E',
-  },
-  nodeOrderText: {
-    ...typography.caption,
-    fontSize: 9,
-    color: colors.text.onDark.secondary,
+  fallbackSub: {
+    fontSize: 11,
+    fontFamily: typography.pixel,
+    color: '#C9C3DD',
     textAlign: 'center',
+    marginBottom: 16,
   },
-  nodeOrderTextActive: {
-    color: colors.accent.gold,
-    fontWeight: '700',
+  radarStatsRow: {
+    flexDirection: 'row',
+    gap: 12,
   },
-  playerNode: {
-    position: 'absolute',
+  radarStatBox: {
+    backgroundColor: '#262042',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
     alignItems: 'center',
-    width: 40,
-    marginLeft: -20,
-    marginTop: -20,
-    zIndex: 10,
-  },
-  playerRadar: {
-    position: 'absolute',
-    top: -5,
-    left: -3,
-    width: 46,
-    height: 46,
-    borderRadius: 23,
-    backgroundColor: 'rgba(74, 144, 226, 0.18)',
     borderWidth: 1,
-    borderColor: 'rgba(74, 144, 226, 0.4)',
+    borderColor: '#3D355C',
   },
-  sonarWave: {
+  radarStatValue: {
+    fontSize: 18,
+    fontFamily: typography.pixelBold,
+    color: '#F2C84B',
+  },
+  radarStatLabel: {
+    fontSize: 10,
+    fontFamily: typography.pixel,
+    color: '#A78BFA',
+    marginTop: 2,
+  },
+  controlsColumn: {
     position: 'absolute',
-    top: -15,
-    left: -13,
-    width: 66,
-    height: 66,
-    borderRadius: 33,
-    backgroundColor: 'rgba(74, 144, 226, 0.25)',
-    borderWidth: 1.5,
-    borderColor: 'rgba(74, 144, 226, 0.8)',
-    zIndex: 1,
+    right: 12,
+    top: 12,
+    gap: 8,
   },
-  playerAvatar: {
+  iconBtn: {
     width: 36,
     height: 36,
-    borderRadius: 18,
-    backgroundColor: '#357ABD',
-    borderWidth: 2,
-    borderColor: '#FFF',
-    justifyContent: 'center',
-    alignItems: 'center',
-    zIndex: 10,
-  },
-  playerLabelPill: {
-    backgroundColor: colors.accent.gold,
-    paddingHorizontal: 6,
-    paddingVertical: 1.5,
-    borderRadius: 3,
-    marginTop: 3,
-    zIndex: 11,
-    alignSelf: 'center',
-  },
-  playerLabelText: {
-    fontSize: 8,
-    fontWeight: '900',
-    color: colors.bg.dusk,
-  },
-  teammateAvatar: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
-    backgroundColor: '#0E7A5D',
-    borderWidth: 1.5,
-    borderColor: '#48E59B',
-    justifyContent: 'center',
-    alignItems: 'center',
-    zIndex: 9,
-  },
-  teammateRadar: {
-    position: 'absolute',
-    width: 44,
-    height: 44,
-    borderRadius: 22,
+    borderRadius: 8,
+    backgroundColor: '#262042',
     borderWidth: 1,
-    borderColor: 'rgba(72, 229, 155, 0.4)',
-    backgroundColor: 'rgba(72, 229, 155, 0.1)',
-    top: -7,
-    left: -7,
+    borderColor: '#3D355C',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  teammateLabelPill: {
-    backgroundColor: '#0E7A5D',
-    borderWidth: 0.5,
-    borderColor: '#48E59B',
-    paddingHorizontal: 4,
-    paddingVertical: 1,
-    borderRadius: 3,
-    marginTop: 2,
-    zIndex: 11,
-    alignSelf: 'center',
-    maxWidth: 70,
+  recenterBtn: {
+    borderColor: '#F2C84B',
   },
-  teammateLabelText: {
-    fontSize: 7.5,
-    fontWeight: '800',
-    color: '#E0FFF2',
+  playerMarkerContainer: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 34,
+    height: 34,
   },
-  squadTelemetryBadge: {
+  headingArrow: {
+    position: 'absolute',
+    top: -4,
+  },
+  playerDot: {
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: '#F2C84B',
+    borderWidth: 2,
+    borderColor: '#1E1A33',
+  },
+  teammateMarker: {
+    backgroundColor: '#1E1A33',
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#5FBF7A',
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(72, 229, 155, 0.15)',
-    borderWidth: 1,
-    borderColor: '#48E59B',
-    paddingHorizontal: 6,
-    paddingVertical: 4,
-    borderRadius: 4,
-    gap: 4,
+    maxWidth: 90,
   },
-  squadPingDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: '#48E59B',
-  },
-  squadTelemetryText: {
-    ...typography.captionBold,
+  teammateLabel: {
     fontSize: 9,
-    color: '#48E59B',
-    letterSpacing: 0.5,
+    fontFamily: typography.pixelBold,
+    color: '#F8F4E6',
+    marginLeft: 3,
   },
-  controlsRow: {
+  checkpointPin: {
+    backgroundColor: '#262042',
+    borderRadius: 12,
+    borderWidth: 1.5,
+    borderColor: '#F8F4E6',
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  checkpointFogged: {
+    backgroundColor: '#2A1B4E',
+    borderColor: '#8B5CF6',
+    borderStyle: 'dashed',
+  },
+  checkpointCurrent: {
+    borderColor: '#F2C84B',
+    backgroundColor: '#382B14',
+  },
+  checkpointCleared: {
+    borderColor: '#5FBF7A',
+    backgroundColor: '#173624',
+  },
+  pinOrderText: {
+    fontSize: 10,
+    fontFamily: typography.pixelBold,
+    color: '#F8F4E6',
+    marginLeft: 3,
+  },
+  compassBar: {
+    position: 'absolute',
+    bottom: 10,
+    left: 12,
+    right: 12,
+    backgroundColor: 'rgba(30, 26, 51, 0.92)',
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#3D355C',
     flexDirection: 'row',
     justifyContent: 'space-between',
-    alignItems: 'center',
-    backgroundColor: '#1E1935',
-    paddingHorizontal: spacing.md,
-    paddingVertical: 8,
-    borderTopWidth: 1,
-    borderTopColor: '#362E52',
-  },
-  controlBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: '#2A2347',
-    paddingHorizontal: 10,
+    paddingHorizontal: 12,
     paddingVertical: 6,
-    borderRadius: 4,
-    borderWidth: 1,
-    borderColor: '#4A3E70',
   },
-  controlText: {
-    ...typography.captionBold,
-    fontSize: 11,
-    color: colors.accent.gold,
-  },
-  zoomGroup: {
+  compassIndicator: {
     flexDirection: 'row',
+    alignItems: 'center',
+  },
+  compassText: {
+    fontSize: 11,
+    fontFamily: typography.pixelBold,
+    color: '#F2C84B',
+  },
+  distanceText: {
+    fontSize: 11,
+    fontFamily: typography.pixelBold,
+    color: '#F8F4E6',
+  },
+  territoryBar: {
+    padding: 10,
+    backgroundColor: '#262042',
+    borderTopWidth: 1,
+    borderTopColor: '#3D355C',
+  },
+  claimButton: {
+    backgroundColor: '#F2C84B',
+    borderRadius: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 10,
     gap: 6,
   },
-  zoomBtn: {
-    width: 28,
-    height: 28,
-    borderRadius: 4,
-    backgroundColor: '#2A2347',
-    borderWidth: 1,
-    borderColor: '#4A3E70',
-    justifyContent: 'center',
-    alignItems: 'center',
+  claimButtonDisabled: {
+    opacity: 0.6,
   },
-  zoomText: {
-    fontSize: 15,
-    fontWeight: '900',
-    color: colors.accent.gold,
-    lineHeight: 18,
-  },
-  tourTargetGlow: {
-    borderColor: colors.accent.gold,
-    borderWidth: 2,
-    shadowColor: colors.accent.gold,
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.9,
-    shadowRadius: 10,
-    elevation: 12,
+  claimButtonText: {
+    fontSize: 12,
+    fontFamily: typography.pixelBold,
+    color: '#1E1A33',
+    letterSpacing: 0.5,
   },
 });

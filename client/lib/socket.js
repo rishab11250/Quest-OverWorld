@@ -1,5 +1,6 @@
 import { io } from 'socket.io-client';
 import { Platform } from 'react-native';
+import { getToken } from './secureStore';
 
 const getSocketUrl = () => {
   if (process.env.EXPO_PUBLIC_API_URL) {
@@ -16,74 +17,68 @@ let lastTelemetrySent = 0;
 const TELEMETRY_THROTTLE_MS = 1500; // Throttle socket GPS transmissions to 1.5s
 
 /**
- * Get or initialize persistent Socket.io connection
+ * Get or initialize persistent authenticated Socket.io connection
  */
-export function getSocket() {
+export async function getSocket() {
+  const token = await getToken();
+
   if (!socketInstance) {
     const url = getSocketUrl();
     socketInstance = io(url, {
+      auth: { token },
       transports: ['websocket', 'polling'],
       autoConnect: true,
       reconnection: true,
       reconnectionAttempts: 10,
       reconnectionDelay: 2000,
     });
+  } else if (token && socketInstance.auth?.token !== token) {
+    socketInstance.auth = { token };
+    if (!socketInstance.connected) {
+      socketInstance.connect();
+    }
   }
+
   return socketInstance;
 }
 
 /**
- * Join team squad room
+ * Join team squad room (identity derived from verified JWT on server)
  */
-export function joinSquadRoom(teamId, user = {}) {
-  if (!teamId || !user?._id) return;
-  const socket = getSocket();
+export async function joinSquadRoom() {
+  const socket = await getSocket();
   if (!socket.connected) {
     socket.connect();
   }
-
-  socket.emit('squad:join', {
-    teamId: String(teamId),
-    userId: String(user._id),
-    userName: user.name || 'Teammate',
-    userAvatar: user.avatar || 'shield-crown',
-  });
+  socket.emit('squad:join');
 }
 
 /**
  * Leave team squad room
  */
-export function leaveSquadRoom(teamId, userId) {
-  if (!teamId || !userId) return;
-  const socket = getSocket();
+export async function leaveSquadRoom() {
+  const socket = await getSocket();
   if (socket?.connected) {
-    socket.emit('squad:leave', {
-      teamId: String(teamId),
-      userId: String(userId),
-    });
+    socket.emit('squad:leave');
   }
 }
 
 /**
  * Broadcast GPS location & heading to fellow squad mates (throttled)
  */
-export function sendSquadTelemetry({ teamId, user, latitude, longitude, heading = 0 }) {
-  if (!teamId || !user?._id || latitude == null || longitude == null) return;
+export async function sendSquadTelemetry({ latitude, longitude, heading = 0 }) {
+  if (latitude == null || longitude == null) return;
 
   const now = Date.now();
   if (now - lastTelemetrySent < TELEMETRY_THROTTLE_MS) return;
   lastTelemetrySent = now;
 
-  const socket = getSocket();
+  const socket = await getSocket();
   if (!socket?.connected) {
     socket.connect();
   }
 
   socket.emit('squad:telemetry', {
-    teamId: String(teamId),
-    userId: String(user._id),
-    userName: user.name || 'Teammate',
-    userAvatar: user.avatar || 'shield-crown',
     latitude,
     longitude,
     heading,

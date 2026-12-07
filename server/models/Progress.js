@@ -33,6 +33,10 @@ const progressSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+    clientScannedAt: {
+      type: Date,
+      default: null,
+    },
   },
   {
     timestamps: true,

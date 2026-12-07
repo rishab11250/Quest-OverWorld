@@ -103,60 +103,59 @@ export default function MapScreen() {
 
   // Live Squad Presence Room Subscription
   useEffect(() => {
-    const teamId = data?.team?._id;
-    if (!teamId || !user?._id) return;
+    let currentSocket = null;
 
-    const socket = getSocket();
-    joinSquadRoom(teamId, user);
+    getSocket().then((socket) => {
+      currentSocket = socket;
+      joinSquadRoom();
 
-    const handleRosterSnapshot = (members) => {
-      setTeammates(members || []);
-    };
+      const handleRosterSnapshot = (members) => {
+        setTeammates(members || []);
+      };
 
-    const handleMemberTelemetry = (member) => {
-      setTeammates((prev) => {
-        const filtered = prev.filter((m) => m.userId !== member.userId);
-        return [...filtered, member];
-      });
-    };
+      const handleMemberTelemetry = (member) => {
+        setTeammates((prev) => {
+          const filtered = prev.filter((m) => m.userId !== member.userId);
+          return [...filtered, member];
+        });
+      };
 
-    const handleMemberJoined = (member) => {
-      setTeammates((prev) => {
-        if (prev.some((m) => m.userId === member.userId)) return prev;
-        return [...prev, member];
-      });
-    };
+      const handleMemberJoined = (member) => {
+        setTeammates((prev) => {
+          if (prev.some((m) => m.userId === member.userId)) return prev;
+          return [...prev, member];
+        });
+      };
 
-    const handleMemberLeft = ({ userId }) => {
-      setTeammates((prev) => prev.filter((m) => m.userId !== userId));
-    };
+      const handleMemberLeft = ({ userId }) => {
+        setTeammates((prev) => prev.filter((m) => m.userId !== userId));
+      };
 
-    socket.on('squad:roster_snapshot', handleRosterSnapshot);
-    socket.on('squad:member_telemetry', handleMemberTelemetry);
-    socket.on('squad:member_joined', handleMemberJoined);
-    socket.on('squad:member_left', handleMemberLeft);
+      socket.on('squad:roster_snapshot', handleRosterSnapshot);
+      socket.on('squad:member_telemetry', handleMemberTelemetry);
+      socket.on('squad:member_joined', handleMemberJoined);
+      socket.on('squad:member_left', handleMemberLeft);
+    });
 
     return () => {
-      socket.off('squad:roster_snapshot', handleRosterSnapshot);
-      socket.off('squad:member_telemetry', handleMemberTelemetry);
-      socket.off('squad:member_joined', handleMemberJoined);
-      socket.off('squad:member_left', handleMemberLeft);
-      leaveSquadRoom(teamId, user._id);
+      if (currentSocket) {
+        currentSocket.off('squad:roster_snapshot');
+        currentSocket.off('squad:member_telemetry');
+        currentSocket.off('squad:member_joined');
+        currentSocket.off('squad:member_left');
+      }
+      leaveSquadRoom();
     };
-  }, [data?.team?._id, user?._id, user]);
+  }, []);
 
   useEffect(() => {
     let watcherSub = null;
     startLocationWatcher((freshCoords) => {
       setLocation(freshCoords);
-      if (data?.team?._id && user?._id) {
-        sendSquadTelemetry({
-          teamId: data.team._id,
-          user,
-          latitude: freshCoords.latitude,
-          longitude: freshCoords.longitude,
-        });
-      }
+      sendSquadTelemetry({
+        latitude: freshCoords.latitude,
+        longitude: freshCoords.longitude,
+      });
     }).then((sub) => {
       watcherSub = sub;
     });
@@ -166,7 +165,7 @@ export default function MapScreen() {
         watcherSub.remove();
       }
     };
-  }, [data?.team?._id, user]);
+  }, []);
 
   const onRefresh = () => {
     setRefreshing(true);
