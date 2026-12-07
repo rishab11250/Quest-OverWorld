@@ -9,6 +9,7 @@ import {
   Platform,
 } from 'react-native';
 import { useFonts } from 'expo-font';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import colors from '../theme/colors';
 import { initOfflineQueue } from '../lib/offlineQueue';
 import { initAudioEngine } from '../lib/sound';
@@ -16,6 +17,16 @@ import OfflineSyncBanner from '../components/OfflineSyncBanner';
 import AtmosphericBackground from '../components/AtmosphericBackground';
 import { FloatingXpProvider } from '../context/FloatingXpContext';
 import { ThemeProvider, useTheme } from '../context/ThemeContext';
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 1000 * 30,
+      gcTime: 1000 * 60 * 60 * 24,
+      retry: 2,
+    },
+  },
+});
 
 function RootNavigator() {
   const { theme, isLight } = useTheme();
@@ -78,11 +89,13 @@ export default function RootLayout() {
   }
 
   return (
-    <ThemeProvider>
-      <FloatingXpProvider>
-        <RootNavigator />
-      </FloatingXpProvider>
-    </ThemeProvider>
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <FloatingXpProvider>
+          <RootNavigator />
+        </FloatingXpProvider>
+      </ThemeProvider>
+    </QueryClientProvider>
   );
 }
 

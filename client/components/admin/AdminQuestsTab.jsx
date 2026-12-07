@@ -26,7 +26,7 @@ export default function AdminQuestsTab({
       <PixelCard variant="gold" style={styles.mapSectionCard}>
         <View style={styles.mapSectionHeader}>
           <View>
-            <Text style={styles.mapSectionTitle}>CAMPUS REALM TOPO MAP</Text>
+            <Text style={styles.mapSectionTitle}>REALM TOPO MAP</Text>
             <Text style={styles.mapSectionSub}>
               {checkpoints.length} Stations & {quests.length} Active Expeditions Placed
             </Text>
@@ -50,7 +50,7 @@ export default function AdminQuestsTab({
       {/* Quests Manager */}
       <View style={styles.cardSection}>
         <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionTitle}>CAMPUS QUESTS ({quests.length})</Text>
+          <Text style={styles.sectionTitle}>REALM QUESTS ({quests.length})</Text>
           <TouchableOpacity
             style={styles.actionBtn}
             onPress={onOpenCreateQuest}
@@ -65,7 +65,7 @@ export default function AdminQuestsTab({
             <View style={styles.questCardTop}>
               <View style={styles.questBadge}>
                 <Text style={styles.questBadgeText}>
-                  {(q.campus || 'Main Campus').toUpperCase()}
+                  {(q.campus || 'Gujarat, India').toUpperCase()}
                 </Text>
               </View>
               <Text style={styles.questPointsLabel}>+{q.totalPoints || 700} PTS BUDGET</Text>

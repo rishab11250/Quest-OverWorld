@@ -44,7 +44,7 @@ const createQuest = async (req, res) => {
     const quest = await Quest.create({
       name,
       description,
-      campus: campus || 'Main Campus',
+      campus: campus || 'Gujarat, India',
       totalPoints: totalPoints || 700,
       status: requestedStatus,
       startAt: startAt ? new Date(startAt) : null,

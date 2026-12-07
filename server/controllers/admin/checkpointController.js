@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const QRCode = require('qrcode');
 const Quest = require('../../models/Quest');
 const Checkpoint = require('../../models/Checkpoint');
+const { isValidCoordinate, isWithinRegionBounds } = require('../../utils/geo');
 
 const getAllAdminCheckpoints = async (req, res) => {
   try {
@@ -37,12 +38,20 @@ const checkPrerequisitesValidity = async (questId, targetCheckpointId, prerequis
   }
 
   if (targetCheckpointId) {
+    const questCheckpoints = await Checkpoint.find({ questId })
+      .select('_id prerequisites')
+      .lean();
+    const byId = new Map(
+      questCheckpoints.map((cp) => [cp._id.toString(), cp.prerequisites || []])
+    );
+
     const targetStr = targetCheckpointId.toString();
     const visited = new Set();
-    const queue = [...prerequisites.map((p) => p.toString())];
+    const queue = prerequisites.map((p) => p.toString());
+    let head = 0;
 
-    while (queue.length > 0) {
-      const curr = queue.shift();
+    while (head < queue.length) {
+      const curr = queue[head++];
       if (curr === targetStr) {
         return {
           valid: false,
@@ -52,9 +61,9 @@ const checkPrerequisitesValidity = async (questId, targetCheckpointId, prerequis
       if (visited.has(curr)) continue;
       visited.add(curr);
 
-      const node = await Checkpoint.findById(curr).select('prerequisites');
-      if (node && Array.isArray(node.prerequisites)) {
-        for (const nextP of node.prerequisites) {
+      const nextPrereqs = byId.get(curr);
+      if (Array.isArray(nextPrereqs)) {
+        for (const nextP of nextPrereqs) {
           queue.push(nextP.toString());
         }
       }
@@ -72,6 +81,17 @@ const createCheckpoint = async (req, res) => {
     if (!questId || !title || !clue || latitude === undefined || longitude === undefined) {
       return res.status(400).json({
         message: 'Quest ID, title, clue, latitude, and longitude are required.',
+      });
+    }
+
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    if (!isValidCoordinate(lat, lng)) {
+      return res.status(400).json({ message: 'Invalid GPS coordinates provided.' });
+    }
+    if (!isWithinRegionBounds(lat, lng)) {
+      return res.status(400).json({
+        message: 'Checkpoint coordinates must be within the Gujarat / India gameplay region.',
       });
     }
 
@@ -104,8 +124,8 @@ const createCheckpoint = async (req, res) => {
       questId,
       title,
       clue,
-      latitude: parseFloat(latitude),
-      longitude: parseFloat(longitude),
+      latitude: lat,
+      longitude: lng,
       radius: radius || 50,
       qrCode: qrToken,
       points: points || 100,
@@ -167,8 +187,20 @@ const updateCheckpoint = async (req, res) => {
     if (qrCode) updateData.qrCode = qrCode;
     if (hints !== undefined) updateData.hints = hints;
 
-    if (latitude !== undefined) updateData.latitude = parseFloat(latitude);
-    if (longitude !== undefined) updateData.longitude = parseFloat(longitude);
+    if (latitude !== undefined || longitude !== undefined) {
+      const lat = latitude !== undefined ? Number(latitude) : existingCheckpoint.latitude;
+      const lng = longitude !== undefined ? Number(longitude) : existingCheckpoint.longitude;
+      if (!isValidCoordinate(lat, lng)) {
+        return res.status(400).json({ message: 'Invalid GPS coordinates provided.' });
+      }
+      if (!isWithinRegionBounds(lat, lng)) {
+        return res.status(400).json({
+          message: 'Checkpoint coordinates must be within the Gujarat / India gameplay region.',
+        });
+      }
+      if (latitude !== undefined) updateData.latitude = lat;
+      if (longitude !== undefined) updateData.longitude = lng;
+    }
 
     if (prerequisites !== undefined) {
       const prereqCheck = await checkPrerequisitesValidity(

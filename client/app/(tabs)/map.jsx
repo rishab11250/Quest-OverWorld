@@ -103,33 +103,35 @@ export default function MapScreen() {
 
   // Live Squad Presence Room Subscription
   useEffect(() => {
+    let cancelled = false;
     let currentSocket = null;
 
+    const handleRosterSnapshot = (members) => {
+      setTeammates(members || []);
+    };
+
+    const handleMemberTelemetry = (member) => {
+      setTeammates((prev) => {
+        const filtered = prev.filter((m) => m.userId !== member.userId);
+        return [...filtered, member];
+      });
+    };
+
+    const handleMemberJoined = (member) => {
+      setTeammates((prev) => {
+        if (prev.some((m) => m.userId === member.userId)) return prev;
+        return [...prev, member];
+      });
+    };
+
+    const handleMemberLeft = ({ userId }) => {
+      setTeammates((prev) => prev.filter((m) => m.userId !== userId));
+    };
+
     getSocket().then((socket) => {
+      if (cancelled || !socket) return;
       currentSocket = socket;
       joinSquadRoom();
-
-      const handleRosterSnapshot = (members) => {
-        setTeammates(members || []);
-      };
-
-      const handleMemberTelemetry = (member) => {
-        setTeammates((prev) => {
-          const filtered = prev.filter((m) => m.userId !== member.userId);
-          return [...filtered, member];
-        });
-      };
-
-      const handleMemberJoined = (member) => {
-        setTeammates((prev) => {
-          if (prev.some((m) => m.userId === member.userId)) return prev;
-          return [...prev, member];
-        });
-      };
-
-      const handleMemberLeft = ({ userId }) => {
-        setTeammates((prev) => prev.filter((m) => m.userId !== userId));
-      };
 
       socket.on('squad:roster_snapshot', handleRosterSnapshot);
       socket.on('squad:member_telemetry', handleMemberTelemetry);
@@ -138,29 +140,37 @@ export default function MapScreen() {
     });
 
     return () => {
+      cancelled = true;
       if (currentSocket) {
-        currentSocket.off('squad:roster_snapshot');
-        currentSocket.off('squad:member_telemetry');
-        currentSocket.off('squad:member_joined');
-        currentSocket.off('squad:member_left');
+        currentSocket.off('squad:roster_snapshot', handleRosterSnapshot);
+        currentSocket.off('squad:member_telemetry', handleMemberTelemetry);
+        currentSocket.off('squad:member_joined', handleMemberJoined);
+        currentSocket.off('squad:member_left', handleMemberLeft);
       }
       leaveSquadRoom();
     };
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     let watcherSub = null;
     startLocationWatcher((freshCoords) => {
+      if (cancelled) return;
       setLocation(freshCoords);
       sendSquadTelemetry({
         latitude: freshCoords.latitude,
         longitude: freshCoords.longitude,
       });
     }).then((sub) => {
-      watcherSub = sub;
+      if (cancelled) {
+        sub?.remove?.();
+      } else {
+        watcherSub = sub;
+      }
     });
 
     return () => {
+      cancelled = true;
       if (watcherSub && typeof watcherSub.remove === 'function') {
         watcherSub.remove();
       }
@@ -213,7 +223,7 @@ export default function MapScreen() {
             ? quest.campus?.toUpperCase()
             : team
               ? `PARTY ${team.name.toUpperCase()} · RADAR`
-              : 'CAMPUS EXPLORATION'}
+              : 'OVERWORLD EXPLORATION'}
         </Text>
       </View>
 
@@ -228,10 +238,12 @@ export default function MapScreen() {
           currentOrder={quest?.currentOrder || 1}
           isCompleted={Boolean(quest?.isCompleted)}
           teammates={teammates}
+          myTeamId={team?._id || null}
           onSelectPin={setSelectedPin}
           onRecenter={handleRecenter}
           onPanStart={() => setMapPanning(true)}
           onPanEnd={() => setMapPanning(false)}
+          onOpenScanner={() => router.push('/camera/scanner')}
         />
       </View>
 
@@ -271,7 +283,7 @@ export default function MapScreen() {
           <Text style={[styles.explorationTitle, { color: theme.text.primary }]}>Perimeter Scanning Active</Text>
           <Text style={[styles.explorationSubtitle, { color: theme.text.secondary }]}>
             Your party is standing by on the grid. No main quest event is active in this sector.
-            Hunt side bounties or explore the campus perimeter.
+            Hunt side bounties or explore the surrounding sector.
           </Text>
 
           {address ? (

@@ -54,10 +54,10 @@ export default function CreateQuestModal({ visible, onClose, onSave, form, setFo
 
             <View style={styles.inlineInputs}>
               <View style={[styles.fieldGroup, { flex: 1.4 }]}>
-                <Text style={styles.inputLabel}>CAMPUS / ZONE LABEL</Text>
+                <Text style={styles.inputLabel}>REGION / ZONE LABEL</Text>
                 <TextInput
                   style={styles.input}
-                  placeholder="e.g. Main Campus · North Block"
+                  placeholder="e.g. Ahmedabad · Gujarat, India"
                   placeholderTextColor="#7E75A0"
                   value={form.campus}
                   onChangeText={(t) => setForm({ ...form, campus: t })}

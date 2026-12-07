@@ -82,15 +82,15 @@ export default function AdminDashboardScreen() {
   const [questForm, setQuestForm] = useState({
     name: '',
     description: '',
-    campus: 'Main Campus',
+    campus: 'Gujarat, India',
     totalPoints: '700',
   });
   const [checkpointForm, setCheckpointForm] = useState({
     questId: '',
     title: '',
     clue: '',
-    latitude: '28.5458',
-    longitude: '77.1926',
+    latitude: '23.0225',
+    longitude: '72.5714',
     radius: '50',
     qrCode: '',
     points: '100',
@@ -363,7 +363,7 @@ export default function AdminDashboardScreen() {
         totalPoints: parseInt(questForm.totalPoints, 10) || 700,
       });
       setQuestModal(false);
-      setQuestForm({ name: '', description: '', campus: 'Main Campus', totalPoints: '700' });
+      setQuestForm({ name: '', description: '', campus: 'Gujarat, India', totalPoints: '700' });
       setActionSuccess('Quest created successfully!');
       fetchAdminData();
     } catch (err) {
@@ -397,7 +397,7 @@ export default function AdminDashboardScreen() {
     if (isNaN(lat) || isNaN(lon)) {
       Alert.alert(
         'Physical Location Required',
-        'Please drop a pin on the interactive campus map to set the exact GPS coordinates.'
+        'Please drop a pin on the interactive map to set the exact GPS coordinates.'
       );
       return;
     }

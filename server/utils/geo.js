@@ -1,3 +1,47 @@
+const GUJARAT_BOUNDS = {
+  minLat: 20.1,
+  maxLat: 24.75,
+  minLng: 68.1,
+  maxLng: 74.5,
+};
+
+const INDIA_BOUNDS = {
+  minLat: 6.5,
+  maxLat: 37.6,
+  minLng: 68.0,
+  maxLng: 97.5,
+};
+
+const INDIA_MAPLIBRE_BOUNDS = [
+  INDIA_BOUNDS.minLng,
+  INDIA_BOUNDS.minLat,
+  INDIA_BOUNDS.maxLng,
+  INDIA_BOUNDS.maxLat,
+];
+
+const DEFAULT_REGION_CENTER = {
+  latitude: 23.0225,
+  longitude: 72.5714,
+  label: 'Ahmedabad, Gujarat',
+};
+
+const isValidCoordinate = (lat, lng) => {
+  if (typeof lat !== 'number' || typeof lng !== 'number') return false;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+  return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+};
+
+const isWithinRegionBounds = (lat, lng, region = 'india') => {
+  if (!isValidCoordinate(lat, lng)) return false;
+  const bounds = region === 'gujarat' ? GUJARAT_BOUNDS : INDIA_BOUNDS;
+  return (
+    lat >= bounds.minLat &&
+    lat <= bounds.maxLat &&
+    lng >= bounds.minLng &&
+    lng <= bounds.maxLng
+  );
+};
+
 /**
  * Calculate distance between two GPS points in meters using the Haversine formula.
  */
@@ -21,5 +65,11 @@ const getDistanceInMeters = (lat1, lon1, lat2, lon2) => {
 };
 
 module.exports = {
+  GUJARAT_BOUNDS,
+  INDIA_BOUNDS,
+  INDIA_MAPLIBRE_BOUNDS,
+  DEFAULT_REGION_CENTER,
+  isValidCoordinate,
+  isWithinRegionBounds,
   getDistanceInMeters,
 };

@@ -186,7 +186,7 @@ export default function ScannerScreen() {
         <MaterialCommunityIcons name="camera-off" size={48} color={colors.accent.coral} />
         <Text style={styles.permissionTitle}>Camera Access Required</Text>
         <Text style={styles.permissionText}>
-          Quest Overworld needs camera access to scan physical checkpoint QR markers on campus.
+          Quest Overworld needs camera access to scan physical checkpoint QR markers in the field.
         </Text>
         <TouchableOpacity
           style={styles.primaryButton}
@@ -298,7 +298,7 @@ export default function ScannerScreen() {
 
         <View style={styles.maskBottom}>
           <Text style={styles.instructionText}>
-            Align campus checkpoint QR marker within the target frame
+            Align checkpoint QR marker within the target frame
           </Text>
 
           {error ? (

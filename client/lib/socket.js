@@ -84,3 +84,21 @@ export async function sendSquadTelemetry({ latitude, longitude, heading = 0 }) {
     heading,
   });
 }
+
+/**
+ * Broadcast tactical map ping (rally | attack | defend) to squad room
+ */
+export async function sendSquadPing({ type = 'rally', latitude, longitude }) {
+  if (latitude == null || longitude == null) return;
+
+  const socket = await getSocket();
+  if (!socket?.connected) {
+    socket.connect();
+  }
+
+  socket.emit('squad:ping', {
+    type,
+    latitude,
+    longitude,
+  });
+}

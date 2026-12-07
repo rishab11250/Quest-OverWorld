@@ -47,10 +47,22 @@ const request = async (endpoint, options = {}) => {
   }
 
   let lastError = null;
+  const REQUEST_TIMEOUT_MS = 8000;
 
   for (const url of candidateUrls) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const onAbort = () => controller.abort();
+    if (options.signal) {
+      if (options.signal.aborted) {
+        controller.abort();
+      } else {
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
     try {
-      const response = await fetch(url, config);
+      const response = await fetch(url, { ...config, signal: controller.signal });
       const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
@@ -68,6 +80,9 @@ const request = async (endpoint, options = {}) => {
         throw err;
       }
       // Otherwise, connection/network failure, try next candidate URL
+    } finally {
+      clearTimeout(timeoutId);
+      options.signal?.removeEventListener('abort', onAbort);
     }
   }
 

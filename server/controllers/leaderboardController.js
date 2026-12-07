@@ -7,41 +7,43 @@ const Submission = require('../models/Submission');
 // @access  Private
 const getLeaderboard = async (req, res) => {
   try {
-    const userTeam = await Team.findOne({ members: req.user._id });
+    const [userTeam, teams, progressCounts, submissionCounts] = await Promise.all([
+      Team.findOne({ members: req.user._id }).select('_id').lean(),
+      Team.find({})
+        .populate('members', 'name')
+        .populate('leader', 'name')
+        .sort({ score: -1, updatedAt: 1 })
+        .lean(),
+      Progress.aggregate([{ $group: { _id: '$teamId', count: { $sum: 1 } } }]),
+      Submission.aggregate([
+        { $match: { status: 'approved' } },
+        { $group: { _id: '$teamId', count: { $sum: 1 } } },
+      ]),
+    ]);
+
     const userTeamId = userTeam ? userTeam._id.toString() : null;
+    const checkpointsMap = new Map(progressCounts.map((p) => [String(p._id), p.count]));
+    const challengesMap = new Map(submissionCounts.map((s) => [String(s._id), s.count]));
 
-    // Fetch all teams sorted by score descending, then updatedAt ascending
-    const teams = await Team.find({})
-      .populate('members', 'name')
-      .populate('leader', 'name')
-      .sort({ score: -1, updatedAt: 1 });
+    const rankings = teams.map((team, index) => {
+      const rank = index + 1;
+      const teamIdStr = team._id.toString();
+      const level = Math.floor((team.score || 0) / 250) + 1;
 
-    const rankings = await Promise.all(
-      teams.map(async (team, index) => {
-        const rank = index + 1;
-        const [checkpointsCount, challengesCount] = await Promise.all([
-          Progress.countDocuments({ teamId: team._id }),
-          Submission.countDocuments({ teamId: team._id, status: 'approved' }),
-        ]);
-
-        const level = Math.floor((team.score || 0) / 250) + 1;
-        const isCurrentTeam = userTeamId === team._id.toString();
-
-        return {
-          rank,
-          _id: team._id,
-          name: team.name,
-          code: team.code,
-          score: team.score || 0,
-          level,
-          membersCount: team.members?.length || 0,
-          leaderName: team.leader?.name || 'Captain',
-          checkpointsCount,
-          challengesCount,
-          isCurrentTeam,
-        };
-      })
-    );
+      return {
+        rank,
+        _id: team._id,
+        name: team.name,
+        code: team.code,
+        score: team.score || 0,
+        level,
+        membersCount: team.members?.length || 0,
+        leaderName: team.leader?.name || 'Captain',
+        checkpointsCount: checkpointsMap.get(teamIdStr) || 0,
+        challengesCount: challengesMap.get(teamIdStr) || 0,
+        isCurrentTeam: userTeamId === teamIdStr,
+      };
+    });
 
     const myTeam = rankings.find((r) => r.isCurrentTeam) || null;
 

@@ -1,6 +1,50 @@
 import { getSetting } from './secureStore';
 import * as Location from 'expo-location';
 
+export const GUJARAT_BOUNDS = {
+  minLat: 20.1,
+  maxLat: 24.75,
+  minLng: 68.1,
+  maxLng: 74.5,
+};
+
+export const INDIA_BOUNDS = {
+  minLat: 6.5,
+  maxLat: 37.6,
+  minLng: 68.0,
+  maxLng: 97.5,
+};
+
+export const INDIA_MAPLIBRE_BOUNDS = [
+  INDIA_BOUNDS.minLng,
+  INDIA_BOUNDS.minLat,
+  INDIA_BOUNDS.maxLng,
+  INDIA_BOUNDS.maxLat,
+];
+
+export const DEFAULT_REGION_CENTER = {
+  latitude: 23.0225,
+  longitude: 72.5714,
+  label: 'Ahmedabad, Gujarat',
+};
+
+export const isValidCoordinate = (lat, lng) => {
+  if (typeof lat !== 'number' || typeof lng !== 'number') return false;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+  return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+};
+
+export const isWithinRegionBounds = (lat, lng, region = 'india') => {
+  if (!isValidCoordinate(lat, lng)) return false;
+  const bounds = region === 'gujarat' ? GUJARAT_BOUNDS : INDIA_BOUNDS;
+  return (
+    lat >= bounds.minLat &&
+    lat <= bounds.maxLat &&
+    lng >= bounds.minLng &&
+    lng <= bounds.maxLng
+  );
+};
+
 // Internal helper: request foreground GPS permissions
 const requestLocationPermission = async () => {
   try {
@@ -9,7 +53,7 @@ const requestLocationPermission = async () => {
       return {
         granted: false,
         error:
-          'Location permission is required to navigate campus checkpoints and verify discoveries.',
+          'Location permission is required to navigate quest checkpoints and verify discoveries.',
       };
     }
     return { granted: true };
@@ -111,7 +155,7 @@ export const reverseGeocodeLocation = async (latitude, longitude) => {
     if (!place) return '';
 
     const parts = [place.name, place.street, place.district, place.city].filter(Boolean);
-    return parts.join(', ') || 'Campus Landmark Coordinates';
+    return parts.join(', ') || 'Landmark Coordinates';
   } catch (err) {
     return '';
   }

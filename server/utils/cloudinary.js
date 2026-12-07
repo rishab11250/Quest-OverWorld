@@ -102,13 +102,21 @@ const uploadImage = async (base64OrDataUrl, folder = 'quest_overworld_proofs') =
       formData.append('signature', signature);
       formData.append('folder', folder);
 
-      const response = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/image/upload`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: formData.toString(),
-      });
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      let response;
+      try {
+        response = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/image/upload`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: formData.toString(),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeoutId);
+      }
 
       const data = await response.json();
       if (data.secure_url) {
@@ -129,7 +137,7 @@ const uploadImage = async (base64OrDataUrl, folder = 'quest_overworld_proofs') =
     const filename = `proof_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
     const filePath = path.join(uploadDir, filename);
 
-    fs.writeFileSync(filePath, buffer);
+    await fs.promises.writeFile(filePath, buffer);
     return `/uploads/${filename}`;
   } catch (err) {
     console.error('Failed to store image on disk:', err);

@@ -115,7 +115,7 @@ export default function CreateCheckpointModal({
 
             {modalStep === 'map' ? (
               <View style={{ gap: spacing.xs }}>
-                <Text style={styles.inputLabel}>CAMPUS MAP PIN (TAP OR DRAG TARGET)</Text>
+                <Text style={styles.inputLabel}>REGION MAP PIN (TAP OR DRAG TARGET)</Text>
                 <AdminLocationPickerMap
                   selectedLocation={selectedLoc}
                   onLocationChange={handleLocationChange}

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   View,
   Text,
@@ -7,13 +7,12 @@ import {
   ActivityIndicator,
   Platform,
   Alert,
-  Dimensions,
 } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import colors from '../theme/colors';
-import typography from '../theme/typography';
-import spacing from '../theme/spacing';
+import typography, { fonts } from '../theme/typography';
 import {
+  DEFAULT_REGION_CENTER,
+  INDIA_MAPLIBRE_BOUNDS,
   formatDistance,
   getDistanceInMeters,
   getBearingAndDirection,
@@ -21,7 +20,6 @@ import {
 } from '../lib/location';
 import { triggerHaptic } from '../lib/haptics';
 import { playSound } from '../lib/sound';
-import { getTimeOfDayAtmosphere } from '../theme/atmosphere';
 import {
   recordExploration,
   getVisitedHexCells,
@@ -31,29 +29,52 @@ import {
 import {
   fetchTerritories,
   claimCurrentTerritory,
+  deployTerritoryGadget,
   buildTerritoryGeoJSON,
+  buildSmokeVeilGeoJSON,
+  buildControlFieldsGeoJSON,
 } from '../lib/territory';
 import {
   RPG_STYLE_URLS,
   FOG_OF_WAR_LAYERS,
   TERRITORY_LAYERS,
+  CONTROL_FIELD_LAYERS,
+  SMOKE_VEIL_LAYERS,
 } from '../lib/rpgMapStyle';
-import { downloadCampusOfflinePack } from '../lib/offlineTiles';
-import { getSocket } from '../lib/socket';
+import { downloadRegionOfflinePack } from '../lib/offlineTiles';
+import { getSocket, sendSquadPing } from '../lib/socket';
+import ARRelicOverlay from './ARRelicOverlay';
 
-const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const MAP_HEIGHT = 360;
 
-// Safe dynamic import for MapLibre
-let MapLibreGL = null;
+// MapLibre v11.5.0 named exports
+let MapLibre = null;
 try {
-  MapLibreGL = require('@maplibre/maplibre-react-native').default;
-  if (MapLibreGL && MapLibreGL.setAccessToken) {
-    MapLibreGL.setAccessToken(null);
-  }
+  MapLibre = require('@maplibre/maplibre-react-native');
 } catch {
-  MapLibreGL = null;
+  MapLibre = null;
 }
+
+const {
+  Map: MapLibreMap,
+  Camera: MapLibreCamera,
+  GeoJSONSource,
+  Layer,
+  Marker,
+} = MapLibre || {};
+
+const PING_CONFIG = {
+  rally: { label: 'Rally', icon: 'flag', color: '#F2C84B' },
+  attack: { label: 'Attack', icon: 'sword', color: '#E8664B' },
+  defend: { label: 'Defend', icon: 'shield', color: '#5FBF7A' },
+};
+
+const formatCountdown = (ms) => {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+};
 
 export default function OverworldMap({
   checkpoints = [],
@@ -62,191 +83,451 @@ export default function OverworldMap({
   currentOrder = 1,
   isCompleted = false,
   teammates = [],
+  myTeamId = null,
   onSelectPin,
   onRecenter,
+  onPanStart,
+  onPanEnd,
+  onOpenScanner,
 }) {
-  const atmosphere = getTimeOfDayAtmosphere();
   const [deviceHeading, setDeviceHeading] = useState(0);
   const [zoomLevel, setZoomLevel] = useState(16);
+  const [is3D, setIs3D] = useState(false);
   const [mapTheme, setMapTheme] = useState('parchment'); // 'parchment' | 'darkFantasy'
   const [visitedHexes, setVisitedHexes] = useState([]);
   const [territoryHexes, setTerritoryHexes] = useState([]);
+  const [smokeOverrides, setSmokeOverrides] = useState({});
+  const [squadPings, setSquadPings] = useState([]);
+  const [pendingPing, setPendingPing] = useState(null);
+  const [scannerPulseUntil, setScannerPulseUntil] = useState(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [claiming, setClaiming] = useState(false);
+  const [deployingGadget, setDeployingGadget] = useState(null);
   const [offlinePackStatus, setOfflinePackStatus] = useState(null);
   const [statusNotification, setStatusNotification] = useState(null);
+  const [arOverlayVisible, setArOverlayVisible] = useState(false);
 
   const cameraRef = useRef(null);
+  const notifTimerRef = useRef(null);
+  const offlineTimerRef = useRef(null);
+  const handoverTimerRef = useRef(null);
 
-  // Subscribe to device compass heading
+  const showNotification = useCallback((msg) => {
+    setStatusNotification(msg);
+    if (notifTimerRef.current) clearTimeout(notifTimerRef.current);
+    notifTimerRef.current = setTimeout(() => {
+      notifTimerRef.current = null;
+      setStatusNotification((curr) => (curr === msg ? null : curr));
+    }, 4000);
+  }, []);
+
+  // Clear pending timers on unmount
   useEffect(() => {
-    let sub = null;
-    startHeadingWatcher((heading) => {
-      setDeviceHeading(heading);
-    }).then((s) => {
-      sub = s;
-    });
     return () => {
-      if (sub?.remove) sub.remove();
+      if (notifTimerRef.current) clearTimeout(notifTimerRef.current);
+      if (offlineTimerRef.current) clearTimeout(offlineTimerRef.current);
+      if (handoverTimerRef.current) clearTimeout(handoverTimerRef.current);
+    };
+  }, []);
+
+  // Subscribe to device compass heading with unmount guard
+  useEffect(() => {
+    let cancelled = false;
+    let sub = null;
+
+    startHeadingWatcher((heading) => {
+      if (!cancelled) setDeviceHeading(heading);
+    }).then((s) => {
+      if (cancelled) {
+        s?.remove?.();
+      } else {
+        sub = s;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      sub?.remove?.();
     };
   }, []);
 
   // Initialize Fog of War and Territory data
   useEffect(() => {
-    let isMounted = true;
+    let cancelled = false;
 
     getVisitedHexCells().then((cells) => {
-      if (isMounted) setVisitedHexes(cells);
+      if (!cancelled) setVisitedHexes(cells);
     });
 
     fetchTerritories().then((data) => {
-      if (isMounted && data?.hexes) {
+      if (!cancelled && data?.hexes) {
         setTerritoryHexes(data.hexes);
       }
     });
 
     return () => {
-      isMounted = false;
+      cancelled = true;
     };
   }, []);
 
-  // Real-time territory updates via Socket.io
+  // Real-time territory, smoke, gadget, and tactical ping updates via Socket.io
   useEffect(() => {
+    let cancelled = false;
     let socket = null;
+
+    const handleClaimed = ({ hex, teamName }) => {
+      if (!hex?.hexId) return;
+      setTerritoryHexes((prev) => [hex, ...prev.filter((h) => h.hexId !== hex.hexId)]);
+      showNotification(`🚩 ${teamName} claimed Sector ${hex.hexId.slice(-4)}`);
+    };
+
+    const handleFlipped = ({ hex, previousTeamName, newTeamName }) => {
+      if (!hex?.hexId) return;
+      setTerritoryHexes((prev) => [hex, ...prev.filter((h) => h.hexId !== hex.hexId)]);
+      showNotification(`⚔️ ${newTeamName} flipped Sector from ${previousTeamName}!`);
+      playSound('fanfare');
+      triggerHaptic('heavy');
+    };
+
+    const handlePingReceived = (ping) => {
+      if (!ping || ping.latitude == null || ping.longitude == null) return;
+      const now = Date.now();
+      const expiresAt = ping.expiresAt || now + 120000;
+      if (now >= expiresAt) return;
+      setSquadPings((prev) => [
+        ...prev.filter((p) => p.id !== ping.id && (p.expiresAt || 0) > now),
+        { ...ping, expiresAt },
+      ]);
+      playSound('radar');
+      triggerHaptic('light');
+      const kind = (ping.type || 'rally').toUpperCase();
+      showNotification(`📍 ${ping.userName || 'Squad'} pinged ${kind}`);
+    };
+
+    const handleGadgetActivated = (payload) => {
+      if (payload?.type !== 'scanner_pulse') return;
+      const expiresMs = Date.parse(payload.expiresAt);
+      const nextUntil = Number.isFinite(expiresMs) ? expiresMs : Date.now() + 180000;
+      setScannerPulseUntil(nextUntil);
+      setNowMs(Date.now());
+      playSound('radar');
+      showNotification(
+        `📡 ${payload.activatedBy || 'Squad'} activated Scanner Pulse (300m radar)!`
+      );
+    };
+
+    const handleTerritorySmoke = (payload) => {
+      if (!payload?.hexId || !payload?.smokeUntil) return;
+      setSmokeOverrides((prev) => ({
+        ...prev,
+        [payload.hexId]: {
+          hexId: payload.hexId,
+          smokeUntil: payload.smokeUntil,
+          smokedByTeamId: payload.smokedByTeamId,
+        },
+      }));
+      setNowMs(Date.now());
+      if (!myTeamId || String(payload.smokedByTeamId) !== String(myTeamId)) {
+        showNotification(`🌫️ ${payload.teamName || 'Rival'} deployed Smoke Veil!`);
+      }
+    };
+
     getSocket().then((s) => {
+      if (cancelled || !s) return;
       socket = s;
-      const handleClaimed = ({ hex, teamName }) => {
-        setTerritoryHexes((prev) => {
-          const filtered = prev.filter((h) => h.hexId !== hex.hexId);
-          return [hex, ...filtered];
-        });
-        showNotification(`🚩 ${teamName} claimed Sector ${hex.hexId.slice(-4)}`);
-      };
-
-      const handleFlipped = ({ hex, previousTeamName, newTeamName }) => {
-        setTerritoryHexes((prev) => {
-          const filtered = prev.filter((h) => h.hexId !== hex.hexId);
-          return [hex, ...filtered];
-        });
-        showNotification(`⚔️ ${newTeamName} flipped Sector from ${previousTeamName}!`);
-        playSound('level_up');
-        triggerHaptic('heavy');
-      };
-
       socket.on('territory:claimed', handleClaimed);
       socket.on('territory:flipped', handleFlipped);
+      socket.on('squad:ping_received', handlePingReceived);
+      socket.on('squad:gadget_activated', handleGadgetActivated);
+      socket.on('territory:smoke', handleTerritorySmoke);
     });
 
     return () => {
+      cancelled = true;
       if (socket) {
-        socket.off('territory:claimed');
-        socket.off('territory:flipped');
+        socket.off('territory:claimed', handleClaimed);
+        socket.off('territory:flipped', handleFlipped);
+        socket.off('squad:ping_received', handlePingReceived);
+        socket.off('squad:gadget_activated', handleGadgetActivated);
+        socket.off('territory:smoke', handleTerritorySmoke);
       }
     };
-  }, []);
+  }, [myTeamId, showNotification]);
 
   // Fog of War: Record player movement exploration
   useEffect(() => {
-    if (!userLocation?.latitude || !userLocation?.longitude) return;
+    if (userLocation?.latitude == null || userLocation?.longitude == null) return;
+    let cancelled = false;
 
     recordExploration(userLocation.latitude, userLocation.longitude).then((result) => {
-      if (result.isNewDiscovery) {
+      if (!cancelled && result?.isNewDiscovery) {
         setVisitedHexes(result.allVisitedCells);
         triggerHaptic('light');
-        playSound('sonar');
+        playSound('radar');
         showNotification(`🗺️ Fog cleared! +${result.newlyDiscoveredCount} hexes explored`);
       }
     });
-  }, [userLocation?.latitude, userLocation?.longitude]);
 
-  const showNotification = (msg) => {
-    setStatusNotification(msg);
-    setTimeout(() => {
-      setStatusNotification((curr) => (curr === msg ? null : curr));
-    }, 4000);
-  };
+    return () => {
+      cancelled = true;
+    };
+  }, [userLocation?.latitude, userLocation?.longitude, showNotification]);
 
-  // Build GeoJSON features for Fog of War and Territories
+  // Auto-purge expired pings, smoke overrides, and Scanner Pulse timer
+  const hasTimedState =
+    squadPings.length > 0 ||
+    Object.keys(smokeOverrides).length > 0 ||
+    scannerPulseUntil != null;
+
+  useEffect(() => {
+    if (!hasTimedState) return;
+
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+
+      setSquadPings((prev) => {
+        const active = prev.filter((p) => (p.expiresAt || 0) > now);
+        return active.length === prev.length ? prev : active;
+      });
+
+      setSmokeOverrides((prev) => {
+        const entries = Object.entries(prev);
+        if (entries.length === 0) return prev;
+        let changed = false;
+        const next = {};
+        for (const [hexId, entry] of entries) {
+          const exp = Date.parse(entry?.smokeUntil);
+          if (Number.isFinite(exp) && exp > now) {
+            next[hexId] = entry;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+
+      setScannerPulseUntil((prev) => (prev != null && now >= prev ? null : prev));
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, [hasTimedState]);
+
+  const scannerPulseRemainingMs = scannerPulseUntil ? Math.max(0, scannerPulseUntil - nowMs) : 0;
+  const isScannerPulseActive = scannerPulseRemainingMs > 0;
+  const discoveryRadiusMeters = isScannerPulseActive ? 300 : 100;
+
+  // Build GeoJSON layers (keep territoryHexes unpolluted by transient smokeOverrides)
   const fogGeoJSON = useMemo(() => buildFogOfWarGeoJSON(visitedHexes), [visitedHexes]);
   const territoryGeoJSON = useMemo(() => buildTerritoryGeoJSON(territoryHexes), [territoryHexes]);
+  const controlFields = useMemo(
+    () => buildControlFieldsGeoJSON(territoryHexes),
+    [territoryHexes]
+  );
 
-  // Recenter Camera to User Coordinates
+  const mergedSmokeHexes = useMemo(() => {
+    const byId = new Map();
+    for (const hex of territoryHexes) {
+      if (hex?.hexId) byId.set(hex.hexId, hex);
+    }
+    for (const [hexId, override] of Object.entries(smokeOverrides)) {
+      const existing = byId.get(hexId);
+      byId.set(hexId, existing ? { ...existing, ...override, hexId } : { ...override, hexId });
+    }
+    return Array.from(byId.values());
+  }, [territoryHexes, smokeOverrides]);
+
+  const smokeVeilGeoJSON = useMemo(
+    () => buildSmokeVeilGeoJSON(mergedSmokeHexes, myTeamId),
+    [mergedSmokeHexes, myTeamId]
+  );
+
+  // Camera imperative helpers (always wrapped in try/catch for native mount safety)
+  const invokeCamera = (fn) => {
+    if (!cameraRef.current) return;
+    try {
+      Promise.resolve(fn(cameraRef.current)).catch(() => {});
+    } catch {
+      // MapView may still be completing native layout
+    }
+  };
+
+  const handleToggle3D = () => {
+    playSound('tap');
+    triggerHaptic('light');
+    setIs3D((prev) => {
+      const next = !prev;
+      const nextPitch = next ? 48 : 0;
+      invokeCamera((cam) => cam.setStop({ pitch: nextPitch, duration: 500, easing: 'ease' }));
+      return next;
+    });
+  };
+
+  const handleZoom = (delta) => {
+    playSound('tap');
+    const nextZoom = Math.max(5, Math.min(20, zoomLevel + delta));
+    setZoomLevel(nextZoom);
+    invokeCamera((cam) => cam.zoomTo(nextZoom, { duration: 250 }));
+  };
+
   const handleRecenter = () => {
     playSound('radar');
     triggerHaptic('medium');
-    if (cameraRef.current && userLocation?.latitude && userLocation?.longitude) {
-      cameraRef.current.setCamera({
-        centerCoordinate: [userLocation.longitude, userLocation.latitude],
-        zoomLevel: 16.5,
-        animationDuration: 800,
-        animationMode: 'flyTo',
-      });
+    if (userLocation?.latitude != null && userLocation?.longitude != null) {
+      invokeCamera((cam) =>
+        cam.flyTo({
+          center: [userLocation.longitude, userLocation.latitude],
+          zoom: 16.5,
+          duration: 800,
+        })
+      );
     }
-    if (onRecenter) onRecenter();
+    onRecenter?.();
   };
 
   // Handle Territory Claim / Rival Flip
   const handleClaimTerritory = async () => {
-    if (!userLocation?.latitude || !userLocation?.longitude) {
+    if (userLocation?.latitude == null || userLocation?.longitude == null) {
       Alert.alert('GPS Required', 'Please wait for fresh GPS coordinates to claim territory.');
       return;
     }
 
     try {
       setClaiming(true);
-      playSound('button_tap');
+      playSound('tap');
       triggerHaptic('medium');
 
       const result = await claimCurrentTerritory(userLocation.latitude, userLocation.longitude);
 
-      if (result.flipped) {
-        playSound('level_up');
+      if (result?.flipped) {
+        playSound('fanfare');
         triggerHaptic('heavy');
         showNotification(result.message || '⚔️ Rival territory flipped!');
       } else {
-        playSound('quest_complete');
+        playSound('coin');
         triggerHaptic('success');
-        showNotification(result.message || '🚩 Sector captured!');
+        showNotification(result?.message || '🚩 Sector captured!');
       }
 
-      if (result.hex) {
-        setTerritoryHexes((prev) => {
-          const filtered = prev.filter((h) => h.hexId !== result.hex.hexId);
-          return [result.hex, ...filtered];
-        });
+      if (result?.hex?.hexId) {
+        setTerritoryHexes((prev) => [
+          result.hex,
+          ...prev.filter((h) => h.hexId !== result.hex.hexId),
+        ]);
       }
     } catch (err) {
-      Alert.alert('Claim Failed', err.message || 'Could not claim sector.');
+      playSound('error');
+      Alert.alert('Claim Failed', err?.message || 'Could not claim sector.');
     } finally {
       setClaiming(false);
     }
   };
 
+  // Handle Territory Gadgets ('scanner_pulse' | 'smoke_veil')
+  const handleDeployGadget = async (type) => {
+    if (deployingGadget) return;
+    if (
+      type === 'smoke_veil' &&
+      (userLocation?.latitude == null || userLocation?.longitude == null)
+    ) {
+      Alert.alert('GPS Required', 'Fresh GPS coordinates are needed to deploy Smoke Veil.');
+      return;
+    }
+
+    try {
+      setDeployingGadget(type);
+      playSound('tap');
+      triggerHaptic('medium');
+
+      const res = await deployTerritoryGadget(
+        type,
+        userLocation?.latitude,
+        userLocation?.longitude
+      );
+
+      if (type === 'scanner_pulse') {
+        const expiresMs = Date.parse(res?.expiresAt);
+        setScannerPulseUntil(Number.isFinite(expiresMs) ? expiresMs : Date.now() + 180000);
+        setNowMs(Date.now());
+        playSound('radar');
+        triggerHaptic('success');
+        showNotification(res?.message || '📡 Scanner Pulse active: 300m radar for 3m!');
+      } else if (type === 'smoke_veil') {
+        if (res?.hexId && res?.smokeUntil) {
+          setSmokeOverrides((prev) => ({
+            ...prev,
+            [res.hexId]: {
+              hexId: res.hexId,
+              smokeUntil: res.smokeUntil,
+              smokedByTeamId: res.smokedByTeamId || myTeamId,
+            },
+          }));
+          setNowMs(Date.now());
+        }
+        playSound('coin');
+        triggerHaptic('success');
+        showNotification(res?.message || '🌫️ Smoke Veil deployed for 5m!');
+      }
+    } catch (err) {
+      playSound('error');
+      Alert.alert('Gadget Failed', err?.message || 'Could not deploy territory gadget.');
+    } finally {
+      setDeployingGadget(null);
+    }
+  };
+
+  // Handle Tactical Ping Selection from Long-Press
+  const handleMapLongPress = (event) => {
+    const lngLat = event?.nativeEvent?.lngLat;
+    if (!Array.isArray(lngLat) || lngLat.length < 2) return;
+    const [longitude, latitude] = lngLat;
+    if (typeof latitude !== 'number' || typeof longitude !== 'number') return;
+    playSound('tap');
+    triggerHaptic('medium');
+    setPendingPing({ latitude, longitude });
+  };
+
+  const handleSendPing = async (type) => {
+    if (!pendingPing) return;
+    const coords = pendingPing;
+    setPendingPing(null);
+    try {
+      await sendSquadPing({
+        type,
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+      });
+      playSound('radar');
+      triggerHaptic('light');
+    } catch (err) {
+      playSound('error');
+      Alert.alert('Ping Failed', err?.message || 'Could not send tactical ping.');
+    }
+  };
+
   // Handle Offline Tile Pack Download
   const handleDownloadOfflinePack = async () => {
-    if (!userLocation?.latitude || !userLocation?.longitude) {
-      Alert.alert('GPS Required', 'GPS position needed to calculate campus bounding box.');
+    if (userLocation?.latitude == null || userLocation?.longitude == null) {
+      Alert.alert('GPS Required', 'GPS position needed to calculate region bounding box.');
       return;
     }
 
     const lat = userLocation.latitude;
     const lng = userLocation.longitude;
     const delta = 0.015;
-    const bounds = [
-      [lng - delta, lat - delta], // SW
-      [lng + delta, lat + delta], // NE
-    ];
+    const bounds = [lng - delta, lat - delta, lng + delta, lat + delta];
 
-    setOfflinePackStatus('Downloading campus tile pack...');
+    setOfflinePackStatus('Downloading region tile pack...');
     triggerHaptic('medium');
 
-    const success = await downloadCampusOfflinePack({
-      name: `Campus-Overworld-${Date.now()}`,
+    const success = await downloadRegionOfflinePack({
+      name: `Region-Overworld-${Date.now()}`,
       bounds,
       minZoom: 14,
       maxZoom: 17,
-      styleURL: RPG_STYLE_URLS[mapTheme],
+      mapStyle: RPG_STYLE_URLS[mapTheme],
       onProgress: ({ percentage }) => {
-        setOfflinePackStatus(`Caching tiles: ${Math.round(percentage)}%`);
+        setOfflinePackStatus(`Caching tiles: ${Math.round(percentage || 0)}%`);
       },
       onError: (err) => {
         Alert.alert('Offline Pack Error', err?.message || 'Tile download failed.');
@@ -255,20 +536,43 @@ export default function OverworldMap({
     });
 
     if (success) {
-      playSound('quest_complete');
+      playSound('coin');
       triggerHaptic('success');
-      setOfflinePackStatus('✅ Campus tiles cached for offline dead zones!');
-      setTimeout(() => setOfflinePackStatus(null), 5000);
+      setOfflinePackStatus('✅ Region tiles cached for offline dead zones!');
+      if (offlineTimerRef.current) clearTimeout(offlineTimerRef.current);
+      offlineTimerRef.current = setTimeout(() => {
+        offlineTimerRef.current = null;
+        setOfflinePackStatus(null);
+      }, 5000);
     }
   };
 
-  // Active target distance & compass info
-  const activeCheckpoint =
-    currentClue || (checkpoints.length > 0 ? checkpoints.find((c) => c.order === currentOrder) || checkpoints[0] : null);
+  // Unmount AR CameraView cleanly before navigating to /camera/scanner
+  const handleProceedToScan = () => {
+    setArOverlayVisible(false);
+    if (handoverTimerRef.current) clearTimeout(handoverTimerRef.current);
+    handoverTimerRef.current = setTimeout(() => {
+      handoverTimerRef.current = null;
+      onOpenScanner?.();
+    }, 60);
+  };
+
+  // Active target checkpoint: merge checkpoint coordinates with currentClue metadata
+  const targetOrder = currentClue?.order || currentOrder;
+  const matchedCheckpoint =
+    checkpoints.find((c) => c.order === targetOrder) || checkpoints[0] || null;
+  const activeCheckpoint = matchedCheckpoint
+    ? { ...matchedCheckpoint, ...(currentClue || {}) }
+    : currentClue;
 
   let targetDistance = null;
   let compassInfo = null;
-  if (userLocation?.latitude && activeCheckpoint?.latitude) {
+  if (
+    userLocation?.latitude != null &&
+    userLocation?.longitude != null &&
+    activeCheckpoint?.latitude != null &&
+    activeCheckpoint?.longitude != null
+  ) {
     targetDistance = getDistanceInMeters(
       userLocation.latitude,
       userLocation.longitude,
@@ -283,11 +587,20 @@ export default function OverworldMap({
     );
   }
 
-  const defaultCoords = userLocation
-    ? [userLocation.longitude, userLocation.latitude]
-    : [77.5946, 12.9716];
+  const showArButton =
+    !isCompleted &&
+    activeCheckpoint?.latitude != null &&
+    targetDistance != null &&
+    targetDistance <= 25;
 
-  const isMapLibreAvailable = Boolean(MapLibreGL && MapLibreGL.MapView && Platform.OS !== 'web');
+  const defaultCoords =
+    userLocation?.latitude != null && userLocation?.longitude != null
+      ? [userLocation.longitude, userLocation.latitude]
+      : [DEFAULT_REGION_CENTER.longitude, DEFAULT_REGION_CENTER.latitude];
+
+  const isMapLibreAvailable = Boolean(
+    MapLibreMap && MapLibreCamera && GeoJSONSource && Layer && Marker && Platform.OS !== 'web'
+  );
 
   return (
     <View style={styles.container}>
@@ -295,18 +608,27 @@ export default function OverworldMap({
       <View style={styles.mapHeader}>
         <View style={styles.hudBadge}>
           <MaterialCommunityIcons name="fog" size={14} color="#A78BFA" />
-          <Text style={styles.hudBadgeText}>{visitedHexes.length} Hexes Explored</Text>
+          <Text style={styles.hudBadgeText}>{visitedHexes.length} Hexes</Text>
         </View>
 
         <View style={styles.hudBadge}>
           <MaterialCommunityIcons name="shield-sword" size={14} color="#F2C84B" />
-          <Text style={styles.hudBadgeText}>{territoryHexes.length} Sectors Held</Text>
+          <Text style={styles.hudBadgeText}>{territoryHexes.length} Sectors</Text>
         </View>
+
+        {isScannerPulseActive && (
+          <View style={[styles.hudBadge, styles.pulseBadge]}>
+            <MaterialCommunityIcons name="radar" size={13} color="#5FBF7A" />
+            <Text style={styles.pulseBadgeText}>
+              300m {formatCountdown(scannerPulseRemainingMs)}
+            </Text>
+          </View>
+        )}
 
         <TouchableOpacity
           style={styles.themeToggleBtn}
           onPress={() => {
-            playSound('button_tap');
+            playSound('tap');
             triggerHaptic('light');
             setMapTheme((t) => (t === 'parchment' ? 'darkFantasy' : 'parchment'));
           }}
@@ -339,43 +661,76 @@ export default function OverworldMap({
       )}
 
       {/* Primary Map Viewport */}
-      <View style={styles.mapViewport}>
+      <View
+        style={styles.mapViewport}
+        onTouchStart={() => onPanStart?.()}
+        onTouchEnd={() => onPanEnd?.()}
+        onTouchCancel={() => onPanEnd?.()}
+      >
         {isMapLibreAvailable ? (
-          <MapLibreGL.MapView
+          <MapLibreMap
             style={styles.mapLibre}
-            styleURL={RPG_STYLE_URLS[mapTheme]}
-            logoEnabled={false}
-            attributionEnabled={false}
+            mapStyle={RPG_STYLE_URLS[mapTheme]}
+            logo={false}
+            attribution={false}
+            onLongPress={handleMapLongPress}
+            onRegionWillChange={() => onPanStart?.()}
+            onRegionDidChange={(e) => {
+              onPanEnd?.();
+              const z = e?.nativeEvent?.zoom;
+              if (typeof z === 'number' && Number.isFinite(z)) {
+                setZoomLevel(z);
+              }
+            }}
           >
-            <MapLibreGL.Camera
+            <MapLibreCamera
               ref={cameraRef}
-              centerCoordinate={defaultCoords}
-              zoomLevel={zoomLevel}
-              animationMode="flyTo"
-              animationDuration={800}
+              initialViewState={{ center: defaultCoords, zoom: 16 }}
+              maxBounds={INDIA_MAPLIBRE_BOUNDS}
+              pitch={is3D ? 48 : 0}
             />
 
             {/* Fog of War Cleared GeoJSON Layer */}
             {fogGeoJSON?.features?.length > 0 && (
-              <MapLibreGL.ShapeSource id="fog-of-war-source" shape={fogGeoJSON}>
-                <MapLibreGL.FillLayer {...FOG_OF_WAR_LAYERS.fill} />
-                <MapLibreGL.LineLayer {...FOG_OF_WAR_LAYERS.line} />
-              </MapLibreGL.ShapeSource>
+              <GeoJSONSource id="fog-of-war-source" data={fogGeoJSON}>
+                <Layer {...FOG_OF_WAR_LAYERS.fill} />
+                <Layer {...FOG_OF_WAR_LAYERS.line} />
+              </GeoJSONSource>
             )}
 
             {/* Territory Conquest GeoJSON Layer */}
             {territoryGeoJSON?.features?.length > 0 && (
-              <MapLibreGL.ShapeSource id="territory-hex-source" shape={territoryGeoJSON}>
-                <MapLibreGL.FillLayer {...TERRITORY_LAYERS.fill} />
-                <MapLibreGL.LineLayer {...TERRITORY_LAYERS.line} />
-              </MapLibreGL.ShapeSource>
+              <GeoJSONSource id="territory-hex-source" data={territoryGeoJSON}>
+                <Layer {...TERRITORY_LAYERS.fill} />
+                <Layer {...TERRITORY_LAYERS.line} />
+              </GeoJSONSource>
+            )}
+
+            {/* Control Fields & Ley-Lines */}
+            {controlFields?.fieldsGeoJSON?.features?.length > 0 && (
+              <GeoJSONSource id="control-field-source" data={controlFields.fieldsGeoJSON}>
+                <Layer {...CONTROL_FIELD_LAYERS.fill} />
+              </GeoJSONSource>
+            )}
+
+            {controlFields?.leyLinesGeoJSON?.features?.length > 0 && (
+              <GeoJSONSource id="ley-line-source" data={controlFields.leyLinesGeoJSON}>
+                <Layer {...CONTROL_FIELD_LAYERS.leyLine} />
+              </GeoJSONSource>
+            )}
+
+            {/* Smoke Veil Shroud Layer */}
+            {smokeVeilGeoJSON?.features?.length > 0 && (
+              <GeoJSONSource id="smoke-veil-source" data={smokeVeilGeoJSON}>
+                <Layer {...SMOKE_VEIL_LAYERS.fill} />
+              </GeoJSONSource>
             )}
 
             {/* Player GPS Pin with Heading Orientation */}
-            {userLocation?.latitude && (
-              <MapLibreGL.PointAnnotation
+            {userLocation?.latitude != null && userLocation?.longitude != null && (
+              <Marker
                 id="player-location"
-                coordinate={[userLocation.longitude, userLocation.latitude]}
+                lngLat={[userLocation.longitude, userLocation.latitude]}
               >
                 <View style={styles.playerMarkerContainer}>
                   <View
@@ -388,17 +743,17 @@ export default function OverworldMap({
                   </View>
                   <View style={styles.playerDot} />
                 </View>
-              </MapLibreGL.PointAnnotation>
+              </Marker>
             )}
 
             {/* Teammates Live GPS Markers */}
             {(teammates || []).map((tm) => {
-              if (!tm.latitude || !tm.longitude) return null;
+              if (tm?.latitude == null || tm?.longitude == null) return null;
               return (
-                <MapLibreGL.PointAnnotation
+                <Marker
                   key={`teammate-${tm.userId}`}
                   id={`teammate-${tm.userId}`}
-                  coordinate={[tm.longitude, tm.latitude]}
+                  lngLat={[tm.longitude, tm.latitude]}
                 >
                   <View style={styles.teammateMarker}>
                     <MaterialCommunityIcons
@@ -410,28 +765,46 @@ export default function OverworldMap({
                       {tm.userName}
                     </Text>
                   </View>
-                </MapLibreGL.PointAnnotation>
+                </Marker>
               );
             })}
 
-            {/* Checkpoints with 100m Fog Discovery Mechanics */}
-            {checkpoints.map((cp) => {
-              if (!cp.latitude || !cp.longitude) return null;
+            {/* Tactical Squad Pings */}
+            {squadPings.map((ping) => {
+              const cfg = PING_CONFIG[ping.type] || PING_CONFIG.rally;
+              return (
+                <Marker
+                  key={`ping-${ping.id}`}
+                  id={`ping-${ping.id}`}
+                  lngLat={[ping.longitude, ping.latitude]}
+                >
+                  <View style={[styles.pingMarker, { borderColor: cfg.color }]}>
+                    <MaterialCommunityIcons name={cfg.icon} size={14} color={cfg.color} />
+                    <Text style={[styles.pingLabel, { color: cfg.color }]} numberOfLines={1}>
+                      {ping.userName || cfg.label}
+                    </Text>
+                  </View>
+                </Marker>
+              );
+            })}
 
-              // Rule: Checkpoint appears if cleared/unlocked OR team is within 100m
+            {/* Checkpoints with 100m (or 300m Scanner Pulse) Fog Discovery Mechanics */}
+            {checkpoints.map((cp) => {
+              if (cp?.latitude == null || cp?.longitude == null) return null;
+
               const isDiscovered =
                 cp.order <= currentOrder ||
-                isCheckpointDiscovered(cp, userLocation, false);
+                isCheckpointDiscovered(cp, userLocation, false, discoveryRadiusMeters);
 
               const isCurrent = cp.order === currentOrder;
               const isCleared = cp.order < currentOrder;
 
               return (
-                <MapLibreGL.PointAnnotation
-                  key={`cp-${cp._id}`}
-                  id={`cp-${cp._id}`}
-                  coordinate={[cp.longitude, cp.latitude]}
-                  onSelected={() => onSelectPin?.(cp)}
+                <Marker
+                  key={`cp-${cp._id || cp.order}`}
+                  id={`cp-${cp._id || cp.order}`}
+                  lngLat={[cp.longitude, cp.latitude]}
+                  onPress={() => onSelectPin?.(cp)}
                 >
                   <View
                     style={[
@@ -466,10 +839,10 @@ export default function OverworldMap({
                       {isDiscovered ? `#${cp.order}` : '?'}
                     </Text>
                   </View>
-                </MapLibreGL.PointAnnotation>
+                </Marker>
               );
             })}
-          </MapLibreGL.MapView>
+          </MapLibreMap>
         ) : (
           /* Graceful Grid Fallback for Web/Development environment */
           <View style={styles.fallbackGrid}>
@@ -500,10 +873,7 @@ export default function OverworldMap({
         <View style={styles.controlsColumn}>
           <TouchableOpacity
             style={styles.iconBtn}
-            onPress={() => {
-              playSound('button_tap');
-              setZoomLevel((z) => Math.min(20, z + 1));
-            }}
+            onPress={() => handleZoom(1)}
             activeOpacity={0.8}
           >
             <MaterialCommunityIcons name="plus" size={20} color="#F8F4E6" />
@@ -511,13 +881,20 @@ export default function OverworldMap({
 
           <TouchableOpacity
             style={styles.iconBtn}
-            onPress={() => {
-              playSound('button_tap');
-              setZoomLevel((z) => Math.max(10, z - 1));
-            }}
+            onPress={() => handleZoom(-1)}
             activeOpacity={0.8}
           >
             <MaterialCommunityIcons name="minus" size={20} color="#F8F4E6" />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.iconBtn, is3D && styles.activeToggleBtn]}
+            onPress={handleToggle3D}
+            activeOpacity={0.8}
+          >
+            <Text style={[styles.pitchBtnText, is3D && styles.pitchBtnTextActive]}>
+              {is3D ? '3D' : '2D'}
+            </Text>
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -536,6 +913,34 @@ export default function OverworldMap({
             <MaterialCommunityIcons name="download" size={18} color="#5FBF7A" />
           </TouchableOpacity>
         </View>
+
+        {/* Inline Long-Press Tactical Ping Selector */}
+        {pendingPing && (
+          <View style={styles.pingSelectorBar}>
+            <Text style={styles.pingSelectorTitle}>DROP PING:</Text>
+            {(['rally', 'attack', 'defend']).map((type) => {
+              const cfg = PING_CONFIG[type];
+              return (
+                <TouchableOpacity
+                  key={type}
+                  style={[styles.pingOptionBtn, { borderColor: cfg.color }]}
+                  onPress={() => handleSendPing(type)}
+                  activeOpacity={0.8}
+                >
+                  <MaterialCommunityIcons name={cfg.icon} size={14} color={cfg.color} />
+                  <Text style={[styles.pingOptionText, { color: cfg.color }]}>{cfg.label}</Text>
+                </TouchableOpacity>
+              );
+            })}
+            <TouchableOpacity
+              style={styles.pingCancelBtn}
+              onPress={() => setPendingPing(null)}
+              activeOpacity={0.8}
+            >
+              <MaterialCommunityIcons name="close" size={16} color="#C9C3DD" />
+            </TouchableOpacity>
+          </View>
+        )}
 
         {/* Compass & Distance HUD Bar */}
         {targetDistance != null && (
@@ -558,8 +963,23 @@ export default function OverworldMap({
         )}
       </View>
 
-      {/* Territory Action Bar: Claim / Flip Hex */}
+      {/* Territory, Gadgets & AR Relic Hunt Action Bar */}
       <View style={styles.territoryBar}>
+        {showArButton && (
+          <TouchableOpacity
+            style={styles.arHuntButton}
+            onPress={() => {
+              playSound('radar');
+              triggerHaptic('medium');
+              setArOverlayVisible(true);
+            }}
+            activeOpacity={0.85}
+          >
+            <MaterialCommunityIcons name="treasure-chest" size={18} color="#1E1A33" />
+            <Text style={styles.arHuntButtonText}>AR RELIC HUNT ({formatDistance(targetDistance)})</Text>
+          </TouchableOpacity>
+        )}
+
         <TouchableOpacity
           style={[styles.claimButton, claiming && styles.claimButtonDisabled]}
           onPress={handleClaimTerritory}
@@ -571,13 +991,71 @@ export default function OverworldMap({
           ) : (
             <>
               <MaterialCommunityIcons name="flag-triangle" size={18} color="#1E1A33" />
-              <Text style={styles.claimButtonText}>
-                CLAIM / FLIP SECTOR (+25 XP)
-              </Text>
+              <Text style={styles.claimButtonText}>CLAIM / FLIP SECTOR (+25 XP)</Text>
             </>
           )}
         </TouchableOpacity>
+
+        <View style={styles.gadgetsRow}>
+          <TouchableOpacity
+            style={[
+              styles.gadgetBtn,
+              isScannerPulseActive && styles.gadgetBtnActive,
+              deployingGadget === 'scanner_pulse' && styles.claimButtonDisabled,
+            ]}
+            onPress={() => handleDeployGadget('scanner_pulse')}
+            disabled={Boolean(deployingGadget)}
+            activeOpacity={0.8}
+          >
+            {deployingGadget === 'scanner_pulse' ? (
+              <ActivityIndicator size="small" color="#5FBF7A" />
+            ) : (
+              <>
+                <MaterialCommunityIcons name="radar" size={15} color="#5FBF7A" />
+                <View style={styles.gadgetTextWrap}>
+                  <Text style={styles.gadgetTitle}>
+                    {isScannerPulseActive
+                      ? `Pulse ${formatCountdown(scannerPulseRemainingMs)}`
+                      : 'Scanner Pulse'}
+                  </Text>
+                  <Text style={styles.gadgetMeta}>20 XP · 300m · 3m</Text>
+                </View>
+              </>
+            )}
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[
+              styles.gadgetBtn,
+              deployingGadget === 'smoke_veil' && styles.claimButtonDisabled,
+            ]}
+            onPress={() => handleDeployGadget('smoke_veil')}
+            disabled={Boolean(deployingGadget)}
+            activeOpacity={0.8}
+          >
+            {deployingGadget === 'smoke_veil' ? (
+              <ActivityIndicator size="small" color="#A78BFA" />
+            ) : (
+              <>
+                <MaterialCommunityIcons name="weather-fog" size={15} color="#A78BFA" />
+                <View style={styles.gadgetTextWrap}>
+                  <Text style={styles.gadgetTitle}>Smoke Veil</Text>
+                  <Text style={styles.gadgetMeta}>25 XP · 5m shroud</Text>
+                </View>
+              </>
+            )}
+          </TouchableOpacity>
+        </View>
       </View>
+
+      {/* AR Relic Overlay Modal */}
+      <ARRelicOverlay
+        visible={arOverlayVisible}
+        checkpoint={activeCheckpoint}
+        userLocation={userLocation}
+        onClose={() => setArOverlayVisible(false)}
+        onProceedToScan={handleProceedToScan}
+      />
     </View>
   );
 }
@@ -594,11 +1072,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: 8,
     backgroundColor: '#262042',
     borderBottomWidth: 1,
     borderBottomColor: '#3D355C',
+    gap: 6,
+    flexWrap: 'wrap',
   },
   hudBadge: {
     flexDirection: 'row',
@@ -612,9 +1092,19 @@ const styles = StyleSheet.create({
   },
   hudBadgeText: {
     fontSize: 11,
-    fontFamily: typography.pixelBold,
+    fontFamily: fonts.bodyBold,
     color: '#F8F4E6',
     marginLeft: 5,
+  },
+  pulseBadge: {
+    borderColor: '#5FBF7A',
+    backgroundColor: '#152B1E',
+  },
+  pulseBadgeText: {
+    fontSize: 10,
+    fontFamily: fonts.bodyBold,
+    color: '#5FBF7A',
+    marginLeft: 4,
   },
   themeToggleBtn: {
     flexDirection: 'row',
@@ -626,7 +1116,7 @@ const styles = StyleSheet.create({
   },
   themeToggleText: {
     fontSize: 10,
-    fontFamily: typography.pixelBold,
+    fontFamily: fonts.bodyBold,
     color: '#F2C84B',
     marginLeft: 4,
   },
@@ -638,7 +1128,7 @@ const styles = StyleSheet.create({
   },
   notificationText: {
     fontSize: 11,
-    fontFamily: typography.pixelBold,
+    fontFamily: fonts.bodyBold,
     color: '#FFFFFF',
   },
   offlineBanner: {
@@ -652,7 +1142,7 @@ const styles = StyleSheet.create({
   },
   offlineBannerText: {
     fontSize: 11,
-    fontFamily: typography.pixelBold,
+    fontFamily: fonts.bodyBold,
     color: '#F2C84B',
   },
   mapViewport: {
@@ -674,14 +1164,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   fallbackHeader: {
-    fontSize: 14,
-    fontFamily: typography.pixelBold,
+    ...typography.displayPixelSm,
     color: '#F2C84B',
-    marginBottom: 4,
+    marginBottom: 6,
   },
   fallbackSub: {
-    fontSize: 11,
-    fontFamily: typography.pixel,
+    fontSize: 12,
+    fontFamily: fonts.body,
     color: '#C9C3DD',
     textAlign: 'center',
     marginBottom: 16,
@@ -701,12 +1190,12 @@ const styles = StyleSheet.create({
   },
   radarStatValue: {
     fontSize: 18,
-    fontFamily: typography.pixelBold,
+    fontFamily: fonts.bodyBold,
     color: '#F2C84B',
   },
   radarStatLabel: {
     fontSize: 10,
-    fontFamily: typography.pixel,
+    fontFamily: fonts.body,
     color: '#A78BFA',
     marginTop: 2,
   },
@@ -726,8 +1215,74 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  activeToggleBtn: {
+    borderColor: '#F2C84B',
+    backgroundColor: '#382B14',
+  },
+  pitchBtnText: {
+    fontSize: 11,
+    fontFamily: fonts.bodyBold,
+    color: '#F8F4E6',
+  },
+  pitchBtnTextActive: {
+    color: '#F2C84B',
+  },
   recenterBtn: {
     borderColor: '#F2C84B',
+  },
+  pingSelectorBar: {
+    position: 'absolute',
+    top: 12,
+    left: 12,
+    right: 58,
+    backgroundColor: 'rgba(30, 26, 51, 0.95)',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#F2C84B',
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  pingSelectorTitle: {
+    fontSize: 10,
+    fontFamily: fonts.bodyBold,
+    color: '#F8F4E6',
+  },
+  pingOptionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+    backgroundColor: '#262042',
+  },
+  pingOptionText: {
+    fontSize: 10,
+    fontFamily: fonts.bodyBold,
+  },
+  pingCancelBtn: {
+    marginLeft: 'auto',
+    padding: 3,
+  },
+  pingMarker: {
+    backgroundColor: '#1E1A33',
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    maxWidth: 100,
+  },
+  pingLabel: {
+    fontSize: 9,
+    fontFamily: fonts.bodyBold,
   },
   playerMarkerContainer: {
     alignItems: 'center',
@@ -760,7 +1315,7 @@ const styles = StyleSheet.create({
   },
   teammateLabel: {
     fontSize: 9,
-    fontFamily: typography.pixelBold,
+    fontFamily: fonts.bodyBold,
     color: '#F8F4E6',
     marginLeft: 3,
   },
@@ -789,7 +1344,7 @@ const styles = StyleSheet.create({
   },
   pinOrderText: {
     fontSize: 10,
-    fontFamily: typography.pixelBold,
+    fontFamily: fonts.bodyBold,
     color: '#F8F4E6',
     marginLeft: 3,
   },
@@ -813,12 +1368,12 @@ const styles = StyleSheet.create({
   },
   compassText: {
     fontSize: 11,
-    fontFamily: typography.pixelBold,
+    fontFamily: fonts.bodyBold,
     color: '#F2C84B',
   },
   distanceText: {
     fontSize: 11,
-    fontFamily: typography.pixelBold,
+    fontFamily: fonts.bodyBold,
     color: '#F8F4E6',
   },
   territoryBar: {
@@ -826,6 +1381,22 @@ const styles = StyleSheet.create({
     backgroundColor: '#262042',
     borderTopWidth: 1,
     borderTopColor: '#3D355C',
+    gap: 8,
+  },
+  arHuntButton: {
+    backgroundColor: '#5FBF7A',
+    borderRadius: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 10,
+    gap: 6,
+  },
+  arHuntButtonText: {
+    fontSize: 12,
+    fontFamily: fonts.bodyBold,
+    color: '#1E1A33',
+    letterSpacing: 0.5,
   },
   claimButton: {
     backgroundColor: '#F2C84B',
@@ -841,8 +1412,43 @@ const styles = StyleSheet.create({
   },
   claimButtonText: {
     fontSize: 12,
-    fontFamily: typography.pixelBold,
+    fontFamily: fonts.bodyBold,
     color: '#1E1A33',
     letterSpacing: 0.5,
+  },
+  gadgetsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  gadgetBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#1E1A33',
+    borderWidth: 1,
+    borderColor: '#3D355C',
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 8,
+    gap: 6,
+    minHeight: 42,
+  },
+  gadgetBtnActive: {
+    borderColor: '#5FBF7A',
+    backgroundColor: '#152B1E',
+  },
+  gadgetTextWrap: {
+    alignItems: 'flex-start',
+  },
+  gadgetTitle: {
+    fontSize: 11,
+    fontFamily: fonts.bodyBold,
+    color: '#F8F4E6',
+  },
+  gadgetMeta: {
+    fontSize: 9,
+    fontFamily: fonts.body,
+    color: '#A78BFA',
   },
 });

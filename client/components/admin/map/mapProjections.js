@@ -40,6 +40,14 @@ export const worldPixelsToLatLon = (worldX, worldY, zoom) => {
   };
 };
 
+export const GUJARAT_LANDMARKS = [
+  { name: 'Ahmedabad Riverfront', latitude: 23.0225, longitude: 72.5714, icon: 'fountain' },
+  { name: 'Surat Hub', latitude: 21.1796, longitude: 72.8662, icon: 'compass-outline' },
+  { name: 'Vadodara Palace', latitude: 22.3072, longitude: 73.1812, icon: 'castle' },
+  { name: 'Rajkot Central', latitude: 22.3039, longitude: 70.8022, icon: 'clock-outline' },
+  { name: 'Gandhinagar Sector', latitude: 23.2156, longitude: 72.6369, icon: 'pillar' },
+];
+
 export const CAMPUS_LANDMARKS = [
   { name: 'North Quad', latitude: 21.1798, longitude: 72.8665, icon: 'fountain' },
   { name: 'Clocktower', latitude: 21.1804, longitude: 72.8672, icon: 'clock-outline' },

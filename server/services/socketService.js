@@ -2,6 +2,7 @@ const { Server } = require('socket.io');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Team = require('../models/Team');
+const { isValidCoordinate, isWithinRegionBounds } = require('../utils/geo');
 
 // In-memory squad presence tracking
 // squadPresence: Map<teamId, Map<userId, { socketId, userId, userName, userAvatar, latitude, longitude, heading, updatedAt }>>
@@ -123,17 +124,14 @@ function initSocketService(httpServer) {
       if (!teamId) return;
 
       const { latitude, longitude, heading } = payload;
-      // Coordinate validity check
-      if (
-        latitude == null ||
-        longitude == null ||
-        isNaN(latitude) ||
-        isNaN(longitude) ||
-        latitude < -90 ||
-        latitude > 90 ||
-        longitude < -180 ||
-        longitude > 180
-      ) {
+      if (latitude == null || longitude == null) return;
+      const lat = Number(latitude);
+      const lng = Number(longitude);
+      if (!isValidCoordinate(lat, lng)) return;
+      if (!isWithinRegionBounds(lat, lng)) {
+        socket.emit('squad:error', {
+          message: 'Telemetry coordinates are outside the supported Gujarat / India gameplay region.',
+        });
         return;
       }
 
@@ -147,8 +145,8 @@ function initSocketService(httpServer) {
         userId,
         userName: socket.user.name,
         userAvatar: socket.user.avatar,
-        latitude: Number(latitude),
-        longitude: Number(longitude),
+        latitude: lat,
+        longitude: lng,
         heading: Number(heading) || 0,
         updatedAt: Date.now(),
       };
@@ -158,6 +156,40 @@ function initSocketService(httpServer) {
       // Broadcast telemetry to other squad members in real-time
       const { socketId, ...broadcastPayload } = memberData;
       socket.to(roomName).emit('squad:member_telemetry', broadcastPayload);
+    });
+
+    // Teammate drops a tactical ping on the map (Rally, Attack, Defend)
+    socket.on('squad:ping', (payload = {}) => {
+      if (!teamId) return;
+
+      const { type = 'rally', latitude, longitude } = payload;
+      const allowedTypes = ['rally', 'attack', 'defend'];
+      const safeType = allowedTypes.includes(type) ? type : 'rally';
+
+      if (latitude == null || longitude == null) return;
+      const lat = Number(latitude);
+      const lng = Number(longitude);
+      if (!isValidCoordinate(lat, lng)) return;
+      if (!isWithinRegionBounds(lat, lng)) {
+        socket.emit('squad:error', {
+          message: 'Ping coordinates are outside the supported Gujarat / India gameplay region.',
+        });
+        return;
+      }
+
+      const now = Date.now();
+      const pingData = {
+        id: `${userId}-${now}`,
+        type: safeType,
+        latitude: lat,
+        longitude: lng,
+        userId,
+        userName: socket.user.name,
+        createdAt: now,
+        expiresAt: now + 2 * 60 * 1000, // 2 minute tactical ping TTL
+      };
+
+      io.to(`squad:${teamId}`).emit('squad:ping_received', pingData);
     });
 
     // Teammate leaves squad room
@@ -196,7 +228,7 @@ function initSocketService(httpServer) {
   });
 
   // Background cleanup for inactive/stale heartbeats
-  setInterval(() => {
+  const cleanupInterval = setInterval(() => {
     const now = Date.now();
     for (const [tId, teamMap] of squadPresence.entries()) {
       for (const [uId, member] of teamMap.entries()) {
@@ -210,6 +242,12 @@ function initSocketService(httpServer) {
       }
     }
   }, 30000);
+  cleanupInterval.unref?.();
+
+  const stopCleanup = () => clearInterval(cleanupInterval);
+  io.on('close', stopCleanup);
+  io.engine?.on?.('close', stopCleanup);
+  httpServer?.once?.('close', stopCleanup);
 
   return io;
 }

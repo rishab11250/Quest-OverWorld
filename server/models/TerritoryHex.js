@@ -47,6 +47,15 @@ const territoryHexSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+    smokeUntil: {
+      type: Date,
+      default: null,
+    },
+    smokedByTeamId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Team',
+      default: null,
+    },
   },
   {
     timestamps: true,

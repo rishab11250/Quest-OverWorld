@@ -6,7 +6,7 @@ const Progress = require('../models/Progress');
 const TeamActivity = require('../models/TeamActivity');
 const HintReveal = require('../models/HintReveal');
 const { evaluateAchievements } = require('../services/achievementService');
-const { getDistanceInMeters } = require('../utils/geo');
+const { getDistanceInMeters, isValidCoordinate, isWithinRegionBounds } = require('../utils/geo');
 
 // @desc    Verify QR code and GPS proximity for a checkpoint
 // @route   POST /api/checkpoints/verify
@@ -127,33 +127,47 @@ const verifyCheckpoint = async (req, res) => {
 
     // 6. Enforce Mandatory GPS Proximity (Honesty-system geofence, optional bypass in testing)
     const isDevBypass = process.env.BYPASS_GEOFENCE === 'true';
-    if (!isDevBypass) {
-      if (latitude == null || longitude == null || isNaN(latitude) || isNaN(longitude)) {
+    const hasCoords = latitude != null || longitude != null;
+    if (!isDevBypass || hasCoords) {
+      if (latitude == null || longitude == null || latitude === '' || longitude === '') {
         return res.status(400).json({
           message:
             'GPS location coordinates (latitude & longitude) are required for checkpoint verification. Please enable device location services.',
         });
       }
 
-      const distance = getDistanceInMeters(
-        latitude,
-        longitude,
-        checkpoint.latitude,
-        checkpoint.longitude
-      );
-
-      const guildPerks = getGuildPerks(team.score || 0);
-      const baseRadius = checkpoint.radius || 50;
-      const maxAllowedRadius = baseRadius + (guildPerks.bonusRadiusMeters || 0);
-      // Allow slight GPS inaccuracy buffer (+25m buffer, or +50m if location is stale from offline fallback)
-      const allowedWithBuffer = maxAllowedRadius + (locationStale ? 50 : 25);
-
-      if (distance == null || distance > allowedWithBuffer) {
+      const lat = Number(latitude);
+      const lng = Number(longitude);
+      if (!isValidCoordinate(lat, lng)) {
+        return res.status(400).json({ message: 'Invalid GPS coordinates provided.' });
+      }
+      if (!isWithinRegionBounds(lat, lng)) {
         return res.status(400).json({
-          message: `Too far from discovery site! You are ${distance ?? 'unknown'}m away (must be within ${maxAllowedRadius}m of ${checkpoint.title}). Move closer to landmark and re-scan.`,
-          distance,
-          allowedRadius: maxAllowedRadius,
+          message: 'GPS coordinates are outside the supported Gujarat / India gameplay region.',
         });
+      }
+
+      if (!isDevBypass) {
+        const distance = getDistanceInMeters(
+          lat,
+          lng,
+          checkpoint.latitude,
+          checkpoint.longitude
+        );
+
+        const guildPerks = getGuildPerks(team.score || 0);
+        const baseRadius = checkpoint.radius || 50;
+        const maxAllowedRadius = baseRadius + (guildPerks.bonusRadiusMeters || 0);
+        // Allow slight GPS inaccuracy buffer (+25m buffer, or +50m if location is stale from offline fallback)
+        const allowedWithBuffer = maxAllowedRadius + (locationStale ? 50 : 25);
+
+        if (distance == null || distance > allowedWithBuffer) {
+          return res.status(400).json({
+            message: `Too far from discovery site! You are ${distance ?? 'unknown'}m away (must be within ${maxAllowedRadius}m of ${checkpoint.title}). Move closer to landmark and re-scan.`,
+            distance,
+            allowedRadius: maxAllowedRadius,
+          });
+        }
       }
     }
 

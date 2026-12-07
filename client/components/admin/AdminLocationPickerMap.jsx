@@ -20,10 +20,11 @@ import {
   DEFAULT_CENTER,
   latLonToWorldPixels,
   worldPixelsToLatLon,
+  GUJARAT_LANDMARKS,
   CAMPUS_LANDMARKS,
 } from './map/mapProjections';
 
-export { CAMPUS_LANDMARKS };
+export { GUJARAT_LANDMARKS, CAMPUS_LANDMARKS };
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -268,7 +269,7 @@ export default function AdminLocationPickerMap({
             style={styles.zoomBtn}
             onPress={() => {
               triggerHaptic('light');
-              setZoom((z) => Math.max(13, z - 1));
+              setZoom((z) => Math.max(5, z - 1));
             }}
             activeOpacity={0.8}
           >

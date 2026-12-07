@@ -14,9 +14,9 @@ const questSchema = new mongoose.Schema(
     },
     campus: {
       type: String,
-      required: [true, 'Please specify campus location'],
+      required: [true, 'Please specify region or campus location'],
       trim: true,
-      default: 'Main Campus',
+      default: 'Gujarat, India',
     },
     checkpoints: [
       {

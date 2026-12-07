@@ -1,16 +1,16 @@
-import * as h3 from 'h3-js';
-import { getSetting, setSetting } from './secureStore';
+import { cellToBoundary, latLngToCell, gridDisk } from 'h3-js';
+import { getJsonItem, setJsonItem } from './storage';
 import { getDistanceInMeters } from './location';
 
-const VISITED_HEXES_KEY = 'fog_visited_hex_cells_v1';
+const VISITED_HEXES_KEY = 'fog_visited_hex_cells_v2';
 export const FOG_RESOLUTION = 9; // ~100m hex diameter
 
 /**
- * Get all explored H3 hex cells from persistent storage
+ * Get all explored H3 hex cells from high-speed MMKV storage
  */
 export async function getVisitedHexCells() {
   try {
-    const cells = await getSetting(VISITED_HEXES_KEY, []);
+    const cells = getJsonItem(VISITED_HEXES_KEY, []);
     return Array.isArray(cells) ? cells : [];
   } catch (err) {
     console.error('[FogOfWar] Error loading visited hexes:', err);
@@ -27,9 +27,8 @@ export async function recordExploration(latitude, longitude, resolution = FOG_RE
     return { isNewDiscovery: false, newlyDiscoveredCount: 0, allVisitedCells: [] };
   }
 
-  const currentCell = h3.latLngToCell(Number(latitude), Number(longitude), resolution);
-  // Unfog current hex plus ring-1 adjacent hexes (visibility radius ~150m)
-  const surroundingCells = h3.gridDisk(currentCell, 1);
+  const currentCell = latLngToCell(Number(latitude), Number(longitude), resolution);
+  const surroundingCells = gridDisk(currentCell, 1);
 
   const existingCells = await getVisitedHexCells();
   const existingSet = new Set(existingCells);
@@ -44,7 +43,7 @@ export async function recordExploration(latitude, longitude, resolution = FOG_RE
 
   if (newCells.length > 0) {
     const updatedArray = Array.from(existingSet);
-    await setSetting(VISITED_HEXES_KEY, updatedArray);
+    setJsonItem(VISITED_HEXES_KEY, updatedArray);
     return {
       isNewDiscovery: true,
       newlyDiscoveredCount: newCells.length,
@@ -66,7 +65,7 @@ export async function recordExploration(latitude, longitude, resolution = FOG_RE
  */
 export function buildFogOfWarGeoJSON(visitedCells = []) {
   const features = visitedCells.map((hexId) => {
-    const boundary = h3.cellToBoundary(hexId, true);
+    const boundary = cellToBoundary(hexId, true);
     return {
       type: 'Feature',
       id: hexId,
@@ -89,12 +88,14 @@ export function buildFogOfWarGeoJSON(visitedCells = []) {
 
 /**
  * Check if a checkpoint is visible / discovered by the player.
- * Rules:
- * 1. Discovered if already cleared/unlocked by sequence/clue.
- * 2. Discovered if player is physically within 100 meters.
- * 3. Otherwise hidden in mysterious fog.
+ * Discovery radius is 100m by default, or 300m when Scanner Pulse gadget is active.
  */
-export function isCheckpointDiscovered(checkpoint, userLocation, isUnlockedOrCleared = false) {
+export function isCheckpointDiscovered(
+  checkpoint,
+  userLocation,
+  isUnlockedOrCleared = false,
+  discoveryRadiusMeters = 100
+) {
   if (isUnlockedOrCleared) return true;
   if (!userLocation || checkpoint.latitude == null || checkpoint.longitude == null) {
     return false;
@@ -107,5 +108,5 @@ export function isCheckpointDiscovered(checkpoint, userLocation, isUnlockedOrCle
     checkpoint.longitude
   );
 
-  return distance != null && distance <= 100;
+  return distance != null && distance <= discoveryRadiusMeters;
 }
